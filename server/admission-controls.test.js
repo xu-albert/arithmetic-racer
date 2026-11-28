@@ -170,14 +170,21 @@ describe("nothing without a pass creates a room or takes a new seat", () => {
 
   it("caps /parties/* requests from one IPv6 /64, however its addresses rotate", async () => {
     const { statuses, retryAfter } = await inOneWindow(async (attempt) => {
+      const send = (i) => SELF.fetch(partyUrl("lobby-router", `adm-flood-${i}`), {
+        headers: { "cf-connecting-ip": `2001:db8:88:${1 + 2 * attempt}::${(i + 1).toString(16)}` },
+      });
+      // Batch the first 300 within-window calls so slow CI runners finish well
+      // inside one 60s limiter bucket and the timeout, even if inOneWindow
+      // retries once across a minute boundary.
       const flood = [];
-      let last;
-      for (let i = 0; i < 301; i++) {
-        last = await SELF.fetch(partyUrl("lobby-router", `adm-flood-${i}`), {
-          headers: { "cf-connecting-ip": `2001:db8:88:${1 + 2 * attempt}::${(i + 1).toString(16)}` },
-        });
-        flood.push(last.status);
+      for (let base = 0; base < 300; base += 25) {
+        const batch = await Promise.all(
+          Array.from({ length: 25 }, (_, offset) => send(base + offset)),
+        );
+        for (const res of batch) flood.push(res.status);
       }
+      const last = await send(300);
+      flood.push(last.status);
       return { statuses: flood, retryAfter: last.headers.get("retry-after") };
     });
     expect(retryAfter).toBe("60");
@@ -187,7 +194,7 @@ describe("nothing without a pass creates a room or takes a new seat", () => {
       headers: { "cf-connecting-ip": "2001:db8:88:2::1" },
     });
     expect(neighbour.status).toBe(403);
-  }, 30_000);
+  }, 60_000);
 });
 
 describe("a seat is its own admission", () => {
