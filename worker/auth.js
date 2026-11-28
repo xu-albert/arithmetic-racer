@@ -137,22 +137,8 @@ function sameAuthEnv(a, b) {
   );
 }
 
-/**
- * Shared per-isolate better-auth instance. better-auth construction (kysely,
- * dialect detection, plugin wiring) is non-trivial, so both `server/server.js`
- * and `worker/session.js` share one cached instance per cold start instead of
- * building two separate ones. Invalidates automatically if any auth-relevant
- * binding or secret changes (e.g. across tests with synthetic `env`).
- *
- * @param {object} env  Cloudflare Worker bindings + secrets
- * @returns {ReturnType<typeof betterAuth>}
- */
-export function getAuthInstance(env) {
-  if (_cachedAuth && _cachedEnv && sameAuthEnv(_cachedEnv, env)) {
-    return _cachedAuth;
-  }
-  const auth = getAuth(env);
-  _cachedEnv = {
+function snapshotAuthEnv(env) {
+  return {
     DB: env.DB,
     BETTER_AUTH_SECRET: env.BETTER_AUTH_SECRET,
     BETTER_AUTH_URL: env.BETTER_AUTH_URL,
@@ -162,6 +148,26 @@ export function getAuthInstance(env) {
     LOOPS_TEMPLATE_WELCOME: env.LOOPS_TEMPLATE_WELCOME,
     LOOPS_TEMPLATE_RESET: env.LOOPS_TEMPLATE_RESET,
   };
+}
+
+/**
+ * Shared per-isolate better-auth instance. better-auth construction (kysely,
+ * dialect detection, plugin wiring) is non-trivial, so both `server/server.js`
+ * and `worker/session.js` share one cached instance per cold start instead of
+ * building two separate ones. Invalidates automatically if any auth-relevant
+ * binding or secret changes (e.g. across tests with synthetic `env`).
+ *
+ * @param {object} env  Cloudflare Worker bindings + secrets
+ * @param {(env: object) => ReturnType<typeof betterAuth>} [buildAuth=getAuth]
+ * @returns {ReturnType<typeof betterAuth>}
+ */
+export function getAuthInstance(env, buildAuth = getAuth) {
+  if (_cachedAuth && _cachedEnv && sameAuthEnv(_cachedEnv, env)) {
+    return _cachedAuth;
+  }
+  const nextEnv = snapshotAuthEnv(env);
+  const auth = buildAuth(env);
+  _cachedEnv = nextEnv;
   _cachedAuth = auth;
   return auth;
 }

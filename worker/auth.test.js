@@ -447,25 +447,16 @@ describe("getAuthInstance isolate cache, BETTER_AUTH_URL, and trustedOrigins", (
     expect(diffDb).not.toBe(diffUrl);
   });
 
-  it("does not corrupt the cached instance when getAuth throws for a new env", () => {
+  it("does not corrupt the cached instance when auth construction throws for a new env", () => {
     _resetAuthCache();
     const valid = getAuthInstance({ ...authEnv });
+    const failingEnv = { ...authEnv, BETTER_AUTH_SECRET: "other-secret-0123456789abcdef" };
+    const failingFactory = () => {
+      throw new Error("auth init failed");
+    };
 
-    const failingDb = new Proxy(
-      {},
-      {
-        get() {
-          throw new Error("auth init failed");
-        },
-        has() {
-          throw new Error("auth init failed");
-        },
-      },
-    );
-    const failingEnv = { ...authEnv, DB: failingDb };
-
-    expect(() => getAuthInstance(failingEnv)).toThrow("auth init failed");
-    expect(() => getAuthInstance(failingEnv)).toThrow("auth init failed");
+    expect(() => getAuthInstance(failingEnv, failingFactory)).toThrow("auth init failed");
+    expect(() => getAuthInstance(failingEnv, failingFactory)).toThrow("auth init failed");
     expect(getAuthInstance({ ...authEnv })).toBe(valid);
   });
 
