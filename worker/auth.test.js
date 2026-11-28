@@ -451,16 +451,18 @@ describe("getAuthInstance isolate cache, BETTER_AUTH_URL, and trustedOrigins", (
     _resetAuthCache();
     const valid = getAuthInstance({ ...authEnv });
 
-    let reads = 0;
-    const failingEnv = {
-      ...authEnv,
-      BETTER_AUTH_SECRET: "different-secret-for-failure-test-0123",
-      get GOOGLE_CLIENT_ID() {
-        reads += 1;
-        if (reads % 2 === 0) throw new Error("auth init failed");
-        return "other-client-id";
+    const failingDb = new Proxy(
+      {},
+      {
+        get() {
+          throw new Error("auth init failed");
+        },
+        has() {
+          throw new Error("auth init failed");
+        },
       },
-    };
+    );
+    const failingEnv = { ...authEnv, DB: failingDb };
 
     expect(() => getAuthInstance(failingEnv)).toThrow("auth init failed");
     expect(() => getAuthInstance(failingEnv)).toThrow("auth init failed");
