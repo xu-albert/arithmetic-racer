@@ -28,8 +28,11 @@
 //                              the root of the room admission-pass key
 //                              (server/admission-pass.js), so private rooms
 //                              and Quick Match answer 503 without it
-//   BETTER_AUTH_URL          — optional explicit base URL (better-auth derives
-//                              one from the request if absent)
+//   BETTER_AUTH_URL          — canonical origin for auth callbacks, cookies,
+//                              and trustedOrigins; set in wrangler.jsonc for
+//                              prod/preview and overridden to
+//                              http://localhost:8787 in .dev.vars for local
+//                              wrangler dev
 //
 // D1 binding (declared in wrangler.jsonc):
 //   env.DB                   — the project's D1 database
@@ -82,14 +85,8 @@ import { MAX_DEVICE_ID_LENGTH } from "./race-result-store.js";
 const LINK_REFUSED = "ACCOUNT_LINK_REQUIRES_VERIFIED_EMAIL";
 const SIGNUP_REFUSED = "OAUTH_EMAIL_NOT_VERIFIED";
 
-// Deployed origins accepted for CSRF/origin checks and callback redirects.
-// Production runs on arithmeticracer.com, while arithmetic-racer.albertwxu.workers.dev
-// and arithmetic-racer-preview.albertwxu.workers.dev remain reachable hosts.
-const DEPLOYED_TRUSTED_ORIGINS = [
-  "https://arithmeticracer.com",
-  "https://arithmetic-racer.albertwxu.workers.dev",
-  "https://arithmetic-racer-preview.albertwxu.workers.dev",
-];
+const PROD_ORIGIN = "https://arithmeticracer.com";
+const PROD_WORKERS_DEV_ORIGIN = "https://arithmetic-racer.albertwxu.workers.dev";
 
 function isLocalhostUrl(value) {
   try {
@@ -101,16 +98,20 @@ function isLocalhostUrl(value) {
 }
 
 function buildTrustedOrigins(baseURL) {
-  const origins = new Set(DEPLOYED_TRUSTED_ORIGINS);
+  const origins = new Set();
   if (typeof baseURL === "string" && baseURL) {
     try {
-      origins.add(new URL(baseURL).origin);
+      const origin = new URL(baseURL).origin;
+      origins.add(origin);
+      if (origin === PROD_ORIGIN) {
+        origins.add(PROD_WORKERS_DEV_ORIGIN);
+      }
     } catch {
       // Ignore malformed URLs; better-auth validates baseURL itself.
     }
   }
   // Allow local dev / vitest origins only when BETTER_AUTH_URL is unset or
-  // explicitly points to localhost, so production never trusts loopback origins.
+  // explicitly points to localhost, so deployed environments never trust loopback origins.
   if (!baseURL || isLocalhostUrl(baseURL)) {
     origins.add("http://localhost");
     origins.add("http://localhost:*");
@@ -150,6 +151,7 @@ export function getAuthInstance(env) {
   if (_cachedAuth && _cachedEnv && sameAuthEnv(_cachedEnv, env)) {
     return _cachedAuth;
   }
+  const auth = getAuth(env);
   _cachedEnv = {
     DB: env.DB,
     BETTER_AUTH_SECRET: env.BETTER_AUTH_SECRET,
@@ -160,8 +162,8 @@ export function getAuthInstance(env) {
     LOOPS_TEMPLATE_WELCOME: env.LOOPS_TEMPLATE_WELCOME,
     LOOPS_TEMPLATE_RESET: env.LOOPS_TEMPLATE_RESET,
   };
-  _cachedAuth = getAuth(env);
-  return _cachedAuth;
+  _cachedAuth = auth;
+  return auth;
 }
 
 /** Test seam: clear the shared per-isolate auth cache. */
@@ -195,9 +197,9 @@ export function getAuth(env) {
 
     secret: env.BETTER_AUTH_SECRET,
 
-    // Set via wrangler.jsonc vars for prod and preview so non-`/api/auth/*`
-    // session lookups never log a cold-start "Base URL could not be determined"
-    // warning; falls back to request derivation if unset locally.
+    // Set via wrangler.jsonc vars for prod and preview (and overridden in
+    // .dev.vars for local wrangler dev) so non-`/api/auth/*` session lookups
+    // never log a cold-start "Base URL could not be determined" warning.
     baseURL: env.BETTER_AUTH_URL,
 
     trustedOrigins: buildTrustedOrigins(env.BETTER_AUTH_URL),
