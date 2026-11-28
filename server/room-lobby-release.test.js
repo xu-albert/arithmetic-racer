@@ -56,6 +56,11 @@ async function withRoom(name, fn, conns = []) {
   const prefixed = name.startsWith("m-") ? name : `m-${name}`;
   const stub = env.PublicRaceRoom.get(env.PublicRaceRoom.idFromName(prefixed));
   return runInDurableObject(stub, async (room) => {
+    // Direct-handler tests drive onAlarm() explicitly. Suppressing real DO
+    // alarm scheduling keeps workerd from firing an immediately-due
+    // autoStartDeadline (deadline = now on the 6th join) or a 5s lobby timer
+    // mid-test while a cross-DO LobbyRouter RPC yields the input gate.
+    room.scheduleNextAlarm = async () => {};
     if (!room.state) await room.onStart();
     room.getConnections = () => connectionIterator(conns);
     room.broadcast = () => {};
