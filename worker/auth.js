@@ -1,9 +1,11 @@
 // better-auth configuration for the arithmetic-racer Worker.
 //
 // Exports:
-//   getAuth(env)                       — returns a configured better-auth instance.
-//                                        The integrator mounts `auth.handler(request)`
-//                                        on requests starting with `/api/auth/`.
+//   getAuth(env)                       — returns a fresh configured better-auth instance.
+//   getAuthInstance(env)               — returns the shared per-isolate better-auth
+//                                        instance used by server/server.js and
+//                                        worker/session.js (rebuilds if auth-relevant
+//                                        env bindings/secrets change).
 //   runClaim(env, userId, deviceId, { source })
 //                                      — attributes recent anonymous race results
 //                                        (CLAIM_WINDOW_MS) to a now-registered
@@ -80,9 +82,98 @@ import { MAX_DEVICE_ID_LENGTH } from "./race-result-store.js";
 const LINK_REFUSED = "ACCOUNT_LINK_REQUIRES_VERIFIED_EMAIL";
 const SIGNUP_REFUSED = "OAUTH_EMAIL_NOT_VERIFIED";
 
+// Deployed origins accepted for CSRF/origin checks and callback redirects.
+// Production runs on arithmeticracer.com, while arithmetic-racer.albertwxu.workers.dev
+// and arithmetic-racer-preview.albertwxu.workers.dev remain reachable hosts.
+const DEPLOYED_TRUSTED_ORIGINS = [
+  "https://arithmeticracer.com",
+  "https://arithmetic-racer.albertwxu.workers.dev",
+  "https://arithmetic-racer-preview.albertwxu.workers.dev",
+];
+
+function isLocalhostUrl(value) {
+  try {
+    const { hostname } = new URL(value);
+    return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
+function buildTrustedOrigins(baseURL) {
+  const origins = new Set(DEPLOYED_TRUSTED_ORIGINS);
+  if (typeof baseURL === "string" && baseURL) {
+    try {
+      origins.add(new URL(baseURL).origin);
+    } catch {
+      // Ignore malformed URLs; better-auth validates baseURL itself.
+    }
+  }
+  // Allow local dev / vitest origins only when BETTER_AUTH_URL is unset or
+  // explicitly points to localhost, so production never trusts loopback origins.
+  if (!baseURL || isLocalhostUrl(baseURL)) {
+    origins.add("http://localhost");
+    origins.add("http://localhost:*");
+    origins.add("http://127.0.0.1");
+    origins.add("http://127.0.0.1:*");
+  }
+  return [...origins];
+}
+
+let _cachedAuth = null;
+let _cachedEnv = null;
+
+function sameAuthEnv(a, b) {
+  return (
+    a.DB === b.DB
+    && a.BETTER_AUTH_SECRET === b.BETTER_AUTH_SECRET
+    && a.BETTER_AUTH_URL === b.BETTER_AUTH_URL
+    && a.GOOGLE_CLIENT_ID === b.GOOGLE_CLIENT_ID
+    && a.GOOGLE_CLIENT_SECRET === b.GOOGLE_CLIENT_SECRET
+    && a.LOOPS_API_KEY === b.LOOPS_API_KEY
+    && a.LOOPS_TEMPLATE_WELCOME === b.LOOPS_TEMPLATE_WELCOME
+    && a.LOOPS_TEMPLATE_RESET === b.LOOPS_TEMPLATE_RESET
+  );
+}
+
+/**
+ * Shared per-isolate better-auth instance. better-auth construction (kysely,
+ * dialect detection, plugin wiring) is non-trivial, so both `server/server.js`
+ * and `worker/session.js` share one cached instance per cold start instead of
+ * building two separate ones. Invalidates automatically if any auth-relevant
+ * binding or secret changes (e.g. across tests with synthetic `env`).
+ *
+ * @param {object} env  Cloudflare Worker bindings + secrets
+ * @returns {ReturnType<typeof betterAuth>}
+ */
+export function getAuthInstance(env) {
+  if (_cachedAuth && _cachedEnv && sameAuthEnv(_cachedEnv, env)) {
+    return _cachedAuth;
+  }
+  _cachedEnv = {
+    DB: env.DB,
+    BETTER_AUTH_SECRET: env.BETTER_AUTH_SECRET,
+    BETTER_AUTH_URL: env.BETTER_AUTH_URL,
+    GOOGLE_CLIENT_ID: env.GOOGLE_CLIENT_ID,
+    GOOGLE_CLIENT_SECRET: env.GOOGLE_CLIENT_SECRET,
+    LOOPS_API_KEY: env.LOOPS_API_KEY,
+    LOOPS_TEMPLATE_WELCOME: env.LOOPS_TEMPLATE_WELCOME,
+    LOOPS_TEMPLATE_RESET: env.LOOPS_TEMPLATE_RESET,
+  };
+  _cachedAuth = getAuth(env);
+  return _cachedAuth;
+}
+
+/** Test seam: clear the shared per-isolate auth cache. */
+export function _resetAuthCache() {
+  _cachedAuth = null;
+  _cachedEnv = null;
+}
+
 /**
  * Build the auth instance against the Worker's D1 binding and env secrets.
- * The integrator imports `getAuth(env)` and uses `auth.handler(request)`.
+ * The integrator imports `getAuth(env)` (or `getAuthInstance(env)` for the
+ * shared per-isolate cache) and uses `auth.handler(request)`.
  *
  * @param {object} env  Cloudflare Worker bindings + secrets
  * @returns {ReturnType<typeof betterAuth>}
@@ -104,10 +195,12 @@ export function getAuth(env) {
 
     secret: env.BETTER_AUTH_SECRET,
 
-    // If the integrator sets BETTER_AUTH_URL we honor it; otherwise better-auth
-    // derives the base URL from the request (works for the single-origin
-    // Worker setup we use).
+    // Set via wrangler.jsonc vars for prod and preview so non-`/api/auth/*`
+    // session lookups never log a cold-start "Base URL could not be determined"
+    // warning; falls back to request derivation if unset locally.
     baseURL: env.BETTER_AUTH_URL,
+
+    trustedOrigins: buildTrustedOrigins(env.BETTER_AUTH_URL),
 
     emailAndPassword: {
       enabled: true,

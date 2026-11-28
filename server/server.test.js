@@ -9,8 +9,9 @@
 // Worker entry (SELF.fetch) and read the seat the room actually assigns, so
 // they cover every path form that can reach a room DO.
 
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import { env, SELF, runInDurableObject } from "cloudflare:test";
+import { _resetAuthCache } from "../worker/auth.js";
 import { _setTestUserId } from "../worker/session.js";
 import { issueAdmissionPass } from "./admission-pass.js";
 
@@ -170,5 +171,41 @@ describe("static asset fallback", () => {
     const res = await SELF.fetch("https://gate.test/privacy.html");
     expect(res.status).toBe(200);
     expect(await res.text()).toContain("Privacy");
+  });
+
+  it("serves static robots.txt allowing public pages and disallowing /admin/ and /api/", async () => {
+    const res = await SELF.fetch("https://gate.test/robots.txt");
+    expect(res.status).toBe(200);
+    const body = await res.text();
+    expect(body).toContain("User-agent: *");
+    expect(body).toContain("Allow: /");
+    expect(body).toContain("Disallow: /admin/");
+    expect(body).toContain("Disallow: /api/");
+  });
+
+  it("serves a valid static favicon.ico", async () => {
+    const res = await SELF.fetch("https://gate.test/favicon.ico");
+    expect(res.status).toBe(200);
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    // Standard ICO header: reserved=0x0000, type=0x0001 (ICO), count>=1
+    expect(bytes.length).toBeGreaterThan(22);
+    expect([...bytes.slice(0, 4)]).toEqual([0, 0, 1, 0]);
+  });
+
+  it("handles cold-start /api/me without a Better Auth Base URL warning", async () => {
+    _resetAuthCache();
+    _setTestUserId(null);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const res = await SELF.fetch("https://gate.test/api/me");
+      expect(res.status).toBe(401);
+      const baseUrlWarnings = warn.mock.calls.filter((args) =>
+        args.some((arg) => String(arg).includes("Base URL could not be determined")),
+      );
+      expect(baseUrlWarnings).toEqual([]);
+    } finally {
+      warn.mockRestore();
+      _resetAuthCache();
+    }
   });
 });

@@ -72,34 +72,28 @@ const DEFAULT_LIMIT = 10;
  * Hard ceiling on rows. D1 bills by rows read and this endpoint is public and
  * unauthenticated, so the LIMIT is not a UI preference — it is the bound that
  * keeps a crafted `?limit=` from turning a page load into a table scan's worth
- * of output. It holds on its own: the cache below may be a no-op on this
- * deployment (see CACHE_CONTROL), and a caller who varies the query would walk
+ * of output. It holds on its own: the cache below is best-effort (and a no-op
+ * on workers.dev; see CACHE_CONTROL), and a caller who varies the query would walk
  * past it anyway. What bounds *rate* rather than size is LEADERBOARD_IP_LIMIT.
  */
 const MAX_LIMIT = 50;
 
 /**
- * How long a stored board *would* stay servable. Read this as intent, not as a
- * description of what happens today.
+ * How long a stored board stays servable in Cloudflare's edge cache.
  *
- * The cache layer below is best-effort. Cloudflare documents functional cache
- * operations for Workers on custom domains, and for Pages functions on either
- * a custom domain or `*.pages.dev`; workers.dev is absent from that list, and
- * this Worker is deployed to `arithmetic-racer.albertwxu.workers.dev` with no
- * `routes` in wrangler.jsonc. `cache.put()` resolves to undefined either way,
- * so on the current deployment it may silently store nothing and every
- * `cache.match()` may miss — i.e. assume the whole layer is a no-op in
- * production until the Worker gets a custom domain or route, or Workers
- * Caching is enabled for it. Both are deploy-topology changes, deliberately
- * out of scope here; the code is kept because it costs nothing and starts
- * working the moment either lands. The real ceiling on abuse in the meantime
- * is LEADERBOARD_IP_LIMIT, which does not depend on any of this.
+ * Production serves on the custom domain `arithmeticracer.com`, where
+ * `caches.default` IS active. On `workers.dev` hosts (preview and the legacy
+ * `arithmetic-racer.albertwxu.workers.dev` subdomain), Cloudflare documents
+ * Cache API operations as a no-op (`cache.put()` resolves to undefined and
+ * `cache.match()` misses). The cache layer is therefore kept best-effort —
+ * `LEADERBOARD_IP_LIMIT` and `MAX_LIMIT` remain the real abuse/rate bounds
+ * and do not depend on cache hits.
  *
- * The number, for when it does apply: 30s rather than the longer end of the
- * useful range, because a racer who has just set a mark reloads the lobby to
- * look for themselves, and half a minute is about the longest that reads as
- * "the board hasn't caught up" rather than "the board is wrong". `max-age=0`
- * is for the browser, which has no business holding a public board privately.
+ * 30s sits at the short end of the useful range because a racer who has just
+ * set a mark reloads the lobby to look for themselves, and half a minute is
+ * about the longest that reads as "the board hasn't caught up" rather than
+ * "the board is wrong". `max-age=0` is for the browser, which has no business
+ * holding a public board privately.
  */
 const CACHE_CONTROL = "public, max-age=0, s-maxage=30";
 
@@ -336,7 +330,7 @@ export async function handleLeaderboard(request, env, ctx) {
   const cache = caches.default;
   const cacheKey = boardCacheKey(url, { difficulty, period, limit });
   // Guarded the way the store below is, and for the same reason: this file
-  // declares the whole cache layer best-effort and unverifiable in production,
+  // declares the whole cache layer best-effort (and inert on workers.dev),
   // so it must not become something the board can fail on. No path is known
   // where match() rejects rather than resolving undefined — this is symmetry
   // with that posture, not a fixed bug. A swallowed lookup just misses, and a

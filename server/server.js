@@ -12,7 +12,7 @@
 import { routePartykitRequest } from "partyserver";
 import { handleRaceResult } from "../worker/routes/race-result.js";
 import { handleGetMe, handleGetMyRaces, handlePostUsername, handleByDevice } from "../worker/routes/me.js";
-import { getAuth } from "../worker/auth.js";
+import { getAuthInstance } from "../worker/auth.js";
 import { readSessionUser } from "../worker/session.js";
 import { handleMatchmakeJoin } from "../worker/routes/matchmake.js";
 import { handleAdminIndex, handleAdminUser, handleAdminContactHandled } from "../worker/routes/admin.js";
@@ -52,15 +52,6 @@ export { RaceRoom } from "./room.js";
 export { LobbyRouter } from "./lobby-router.js";
 export { PublicRaceRoom } from "./public-room.js";
 
-// Cache the auth instance per-isolate. better-auth construction is non-trivial
-// (kysely + dialect detection + plugin wiring); initializing once per cold
-// start is plenty for our traffic.
-let _auth = null;
-function authFor(env) {
-  if (!_auth) _auth = getAuth(env);
-  return _auth;
-}
-
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -68,7 +59,7 @@ export default {
 
     // Phase A — auth + stats
     if (pathname.startsWith("/api/auth/")) {
-      return authFor(env).handler(request);
+      return getAuthInstance(env).handler(request);
     }
     if (pathname === "/api/race-result" && request.method === "POST") {
       return handleRaceResult(request, env);

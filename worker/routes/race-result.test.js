@@ -465,7 +465,12 @@ describe("POST /api/race-result — bounded solo contract", () => {
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       const res = await handleRaceResult(makeRequest(makeBody()), {
-        ...env, DB: { prepare() { throw failure; } },
+        ...env,
+        DB: {
+          prepare() { throw failure; },
+          batch() { throw failure; },
+          exec() { throw failure; },
+        },
       });
       expect(res.status).toBe(500);
       expect(await res.json()).toEqual({ error: "db_error" });

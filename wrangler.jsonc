@@ -14,9 +14,14 @@
   // lines from worker/logger.js are queryable. Sampling is 1 (keep everything)
   // because current traffic is low enough that full retention is cheap and
   // partial sampling makes rare errors unfindable. Revisit if volume grows.
+  // Note: `redact_query_string: true` is enabled via Cloudflare's Worker
+  // Settings API because Wrangler 4.88 does not yet expose it in config.
   "observability": {
     "enabled": true,
     "head_sampling_rate": 1
+  },
+  "vars": {
+    "BETTER_AUTH_URL": "https://arithmeticracer.com"
   },
   "d1_databases": [
     {
@@ -148,6 +153,9 @@
         "enabled": true,
         "head_sampling_rate": 1
       },
+      "vars": {
+        "BETTER_AUTH_URL": "https://arithmetic-racer-preview.albertwxu.workers.dev"
+      },
       "d1_databases": [
         {
           "binding": "DB",
@@ -193,10 +201,7 @@
         { "name": "ROOM_CREATE_IP_LIMIT", "namespace_id": "2006", "simple": { "limit": 10, "period": 60 } },
         { "name": "PARTIES_IP_LIMIT", "namespace_id": "2007", "simple": { "limit": 300, "period": 60 } },
         { "name": "CONTACT_IP_LIMIT", "namespace_id": "2005", "simple": { "limit": 1, "period": 60 } }
-      ],
-      "alias": {
-        "obscenity": "./node_modules/obscenity/dist/index.js"
-      }
+      ]
     }
   }
 }
