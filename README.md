@@ -6,7 +6,7 @@ A real-time multiplayer arithmetic race. Players join a lobby, agree on difficul
 
 Solo-vs-bots, accounts and stats, private multiplayer rooms, public Quick Match, and the lobby leaderboards are all on `main`.
 
-Live: https://arithmetic-racer.albertwxu.workers.dev
+Live: https://arithmeticracer.com
 
 ## Local development
 

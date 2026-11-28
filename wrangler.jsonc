@@ -177,9 +177,9 @@
         { "tag": "v1", "new_sqlite_classes": ["RaceRoom"] },
         { "tag": "v2", "new_sqlite_classes": ["PublicRaceRoom", "LobbyRouter"] }
       ],
-      // Repeated for the same reason as observability above: named envs do not
-      // inherit top-level config, so omitting this ships preview with no
-      // limiter and — worse — makes the seam fail open there silently.
+      // Named envs do not inherit top-level bindings, so omitting this ships
+      // preview with no limiter and — worse — makes the seam fail open there
+      // silently.
       "ratelimits": [
         {
           "name": "RACE_RESULT_LIMIT",
