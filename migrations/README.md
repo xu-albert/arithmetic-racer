@@ -183,13 +183,11 @@ sequence gapless and unique.
 none of them needs re-applying — but note that a number now means a different
 file than it did in older session logs and PR descriptions.
 
-`0008` is the exception, and it is a live drift, not something the renumber
-caused: as of 2026-08-13 `npm run check:schema` reports it unapplied on **both**
-prod and preview (no `context` column, and `kind` still checks against
-`('general', 'deletion')` only). Renaming an unapplied file is harmless — it is
-simply applied under the new name — but it does have to be applied, and until it
-is, bug reports cannot be stored. See *Ordering against the Worker deploy* above
-for why general and deletion messages keep working meanwhile.
+`0008` was unapplied on both databases at the time of the renumber (and `0009`
+was later skipped as well), leaving bug reports and race-result writes failing
+until both were caught. On 2026-11-28, `0008_contact_bug_reports.sql` and
+`0009_race_results_points.sql` were applied to **both** prod and preview and
+`npm run check:schema` verified zero schema differences on both databases.
 
 The renumber is safe against wrangler's `d1_migrations` ledger, re-verified
 2026-08-13: every renamed file is one that ledger has never recorded under
