@@ -70,31 +70,28 @@ function windowCaption(period, periodStartIso) {
 /**
  * Which board this is, in the words on its two tabs: "Hard, All-time".
  *
- * Every line the status region announces opens with this. An aria-live region
- * assigned text it already holds is commonly not re-announced, so two boards
- * that would otherwise share a sentence — the fourteen that can come up empty,
- * most of all — have to differ somewhere, and the board's own name is the
- * honest place for them to differ.
+ * Every non-empty status line opens with this. An aria-live region assigned
+ * text it already holds is commonly not re-announced, so two boards that would
+ * otherwise share a sentence — empty bounded windows especially — have to
+ * differ somewhere, and the board's own name is the honest place for them to
+ * differ.
  */
 function boardLabel(difficulty, period) {
   const label = PERIODS.find((p) => p.id === period)?.label ?? titleCase(period);
   return `${titleCase(difficulty)}, ${label}`;
 }
 
-/** Empty-state copy, worded for the window that came up empty. */
+/** Empty-state copy for bounded windows; all-time boards stay blank. */
 function emptyMessage(difficulty, period) {
-  const who = boardLabel(difficulty, period);
-  if (period === "all") {
-    return `${who} — no qualifying races yet. Finish a standard multiplayer race while signed in and you'll be first.`;
-  }
-  return `${who} — nobody has posted a qualifying race in this window yet.`;
+  if (period === "all") return "";
+  return `${boardLabel(difficulty, period)} — nobody has posted a qualifying race in this window yet.`;
 }
 
 /**
  * The one-line board summary that goes in the aria-live status region.
  *
  * That region is the only thing spoken when the board changes, so it must not
- * be left empty on a successful load: a racer using a screen reader presses
+ * be left empty on a populated load: a racer using a screen reader presses
  * "Hard", hears nothing, and has to walk into the table to find out whether
  * anything happened. One short line, because it is announced rather than read.
  */

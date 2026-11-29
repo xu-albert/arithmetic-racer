@@ -84,42 +84,37 @@ test("windowCaption stays quiet when the server sent no boundary", () => {
 
 // ---------- emptyMessage ----------
 
-test("emptyMessage words the all-time empty state differently from a window", () => {
-  const all = emptyMessage("hard", "all");
+test("emptyMessage leaves the all-time empty state blank and explains empty windows", () => {
+  for (const d of DIFFICULTIES) {
+    assert.equal(emptyMessage(d, "all"), "");
+  }
   const day = emptyMessage("hard", "day");
-  assert.notEqual(all, day);
-  // The all-time board being empty means nobody has ever qualified, so it is
-  // the one that should explain how to qualify.
-  assert.match(all, /multiplayer/i);
   assert.match(day, /window/i);
-  // Finishing is what qualifies — there is no placement predicate anywhere in
-  // boardSql, so the one line that tells a new racer how to get on the board
-  // must not ask them to win one.
-  assert.doesNotMatch(all, /\bwins?\b/i);
 });
 
-test("emptyMessage names the board, so two empty boards never read alike", () => {
+test("emptyMessage names each bounded empty board so no two read alike", () => {
   // The status region is aria-live and is commonly silent when assigned text
-  // it already holds. Fourteen of the fifteen boards can be empty at once on a
-  // quiet day, so a shared sentence would make those tab switches announce
-  // nothing at all — the gap boardSummary was added to close, reappearing on
-  // exactly the boards with no rows to fall back on.
+  // it already holds. Bounded windows can all be empty at once on a quiet day,
+  // so each names its board rather than repeating one shared sentence.
+  const bounded = PERIODS.filter((p) => p.id !== "all");
   const seen = new Set();
   for (const d of DIFFICULTIES) {
-    for (const p of PERIODS) seen.add(emptyMessage(d, p.id));
+    for (const p of bounded) seen.add(emptyMessage(d, p.id));
   }
-  assert.equal(seen.size, DIFFICULTIES.length * PERIODS.length);
-  assert.notEqual(emptyMessage("easy", "all"), emptyMessage("medium", "all"));
+  assert.equal(seen.size, DIFFICULTIES.length * bounded.length);
+  assert.notEqual(emptyMessage("easy", "day"), emptyMessage("medium", "day"));
   assert.notEqual(emptyMessage("easy", "day"), emptyMessage("easy", "week"));
 });
 
-test("boardLabel is the one name both announcements open with", () => {
+test("boardLabel is the one name populated and bounded-empty announcements open with", () => {
   assert.equal(boardLabel("hard", "all"), "Hard, All-time");
   assert.equal(boardLabel("medium", "week"), "Medium, This week");
   for (const d of DIFFICULTIES) {
     for (const p of PERIODS) {
       const label = boardLabel(d, p.id);
-      assert.ok(emptyMessage(d, p.id).startsWith(label), `${d}/${p.id} empty state`);
+      if (p.id !== "all") {
+        assert.ok(emptyMessage(d, p.id).startsWith(label), `${d}/${p.id} empty state`);
+      }
       assert.ok(boardSummary(d, p.id, 3).startsWith(label), `${d}/${p.id} summary`);
     }
   }
@@ -460,11 +455,15 @@ test("a painted board announces which board it is, filled or empty", async () =>
 
     host.clickTab("difficulty", "easy");
     await settle();
-    // Empty is the one case that must not leave the region silent *or*
-    // repeating: the line names the board so the next empty one differs.
+    // Empty all-time boards keep the status line blank (hidden via :empty).
+    assert.equal(host.statusEl.textContent, "");
+
+    host.clickTab("period", "day");
+    await settle();
+    // Bounded empty windows still name the board so tab switches announce distinctly.
     assert.equal(
       host.statusEl.textContent,
-      "Easy, All-time — no qualifying races yet. Finish a standard multiplayer race while signed in and you'll be first."
+      "Easy, Today — nobody has posted a qualifying race in this window yet."
     );
   } finally {
     fetches.restore();
