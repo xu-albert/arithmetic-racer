@@ -1,7 +1,7 @@
 // Persistent app header.
 //
 // Layout:
-//   left:  "Arithmetic Racer" branding
+//   left:  "Arithmetic Racer" home link
 //   right: CREATE ACCOUNT / SIGN IN  (logged out)
 //          username dropdown (Profile / Log out)  (logged in)
 //          + Races pill (always shown)

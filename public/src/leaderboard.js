@@ -81,7 +81,7 @@ function boardLabel(difficulty, period) {
   return `${titleCase(difficulty)}, ${label}`;
 }
 
-/** Empty-state copy, worded for the window that came up empty. */
+/** Empty-state copy for bounded windows; all-time boards stay blank. */
 function emptyMessage(difficulty, period) {
   if (period === "all") return "";
   return `${boardLabel(difficulty, period)} — nobody has posted a qualifying race in this window yet.`;
@@ -91,7 +91,7 @@ function emptyMessage(difficulty, period) {
  * The one-line board summary that goes in the aria-live status region.
  *
  * That region is the only thing spoken when the board changes, so it must not
- * be left empty on a successful load: a racer using a screen reader presses
+ * be left empty on a populated load: a racer using a screen reader presses
  * "Hard", hears nothing, and has to walk into the table to find out whether
  * anything happened. One short line, because it is announced rather than read.
  */

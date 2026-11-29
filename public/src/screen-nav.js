@@ -1,6 +1,7 @@
-// Screen switching and Profile return-screen tracking for main.js.
-// Extracted so unit tests can exercise direct ?room= boot, in-room Profile
-// open/close, and results->Profile->results without a browser.
+// Screen switching, Profile return-screen tracking, and header home navigation
+// for main.js. Extracted so unit tests can exercise direct ?room= boot,
+// in-room Profile open/close, results->Profile->results, and brand-link home
+// navigation without a browser.
 
 export function createScreenNav({ screens, onLobbyShown, onEnsureLobbyWired } = {}) {
   let currentScreen = null;
