@@ -256,12 +256,12 @@ export async function sendResetEmail(env, { to, resetUrl }) {
  * Deliberately excludes the message body and submitter email for privacy.
  *
  * @param {object} env
- * @param {{ to: string, kind: string, hasEmail: boolean | string }} input
+ * @param {{ to: string, kind: string, hasEmail: boolean }} input
  */
 export async function sendContactNotification(env, { to, kind, hasEmail }) {
   const rawKind = typeof kind === "string" && kind.trim() ? kind.trim() : "general";
   const safeKind = rawKind.replace(/[\r\n]+/g, " ");
-  const hasEmailLabel = hasEmail === true || hasEmail === "yes" ? "Yes" : "No";
+  const hasEmailLabel = hasEmail === true ? "Yes" : "No";
   const subject = `New Arithmetic Racer contact (${safeKind})`;
 
   const html = renderLayout({
