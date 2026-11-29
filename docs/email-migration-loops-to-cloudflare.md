@@ -2,6 +2,17 @@
 
 Handoff notes. Everything you need to pick this up cold.
 
+> **Superseded on current provider (2026-11-29).** This Worker has since moved off Loops to
+> **Resend** (`worker/email.js`), with all three templates already rendered in code as
+> inline-styled HTML plus a plain-text fallback (`sendWelcomeEmail`, `sendResetEmail`,
+> `sendContactNotification`), all `LOOPS_*` env vars retired in favor of `RESEND_API_KEY` and
+> optional `EMAIL_FROM`, and `worker/routes/contact.js` guarding solely on `env.CONTACT_EMAIL`.
+> The Loops-specific assumptions below (status note, template-porting step, and Loops secret
+> cleanup) no longer apply; treat `worker/email.js`, `worker/auth.js`, and
+> `worker/routes/contact.js` as the authoritative source for the current setup. The Cloudflare
+> Email Service entitlement evidence and Workers binding notes below still apply if a migration
+> from Resend to Cloudflare Email Service is later revisited.
+
 ## Status: BLOCKED on Workers Paid (checked 2026-07-28)
 
 **Email Sending requires the Workers Paid plan ($5/mo). This account is on the free plan, so no
@@ -69,25 +80,13 @@ email is confined to `worker/email.js`, which has already survived Resend → Br
 
 ## Current state
 
-Three send paths, all funnelling through `worker/email.js`:
+Superseded (2026-11-29): the Loops wrapper (`sendTransactional`, `LOOPS_API_KEY`, and
+`LOOPS_TEMPLATE_*`) has been replaced by Resend with in-code HTML/text templates. See the
+authoritative files directly for the current send paths, env vars, and DI seam:
 
-| Path | Caller | Template var | Notes |
-|---|---|---|---|
-| Welcome | `worker/auth.js:227` | `LOOPS_TEMPLATE_WELCOME` | signup, no variables |
-| Password reset | `worker/auth.js:114` | `LOOPS_TEMPLATE_RESET` | better-auth callback, passes `resetUrl` |
-| Contact notification | `worker/routes/contact.js:255-261` | `LOOPS_TEMPLATE_CONTACT` | to `CONTACT_EMAIL`, body deliberately excluded |
-
-Files in scope:
-
-- `worker/email.js` — the whole wrapper. `sendTransactional` + `sendWelcomeEmail` +
-  `sendResetEmail` + the `sendEmail` back-compat alias.
-- `worker/email.test.js` — 9 tests, all built on mocking `globalThis.fetch`.
-- `worker/auth.js:70` — imports `sendResetEmail`, `sendWelcomeEmail`.
-- `worker/routes/contact.js:167` — DI seam: `const sendMail = deps.sendMail ?? sendTransactional`.
-- `worker/routes/contact.test.js:97,195` — asserts on `LOOPS_TEMPLATE_CONTACT`.
-
-Env vars to retire: `LOOPS_API_KEY`, `LOOPS_TEMPLATE_WELCOME`, `LOOPS_TEMPLATE_RESET`,
-`LOOPS_TEMPLATE_CONTACT`. **`CONTACT_EMAIL` stays.**
+- `worker/email.js` (`worker/email.test.js`) — Resend wrapper, default sender, and templates (`sendEmail`, `sendWelcomeEmail`, `sendResetEmail`, `sendContactNotification`)
+- `worker/auth.js` (`worker/auth.test.js`) — `RESEND_API_KEY` / `EMAIL_FROM` env list and welcome/reset callers
+- `worker/routes/contact.js` (`worker/routes/contact.test.js`) — `CONTACT_EMAIL`-gated notification and `deps.sendMail` seam
 
 ## Target state
 
