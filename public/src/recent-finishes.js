@@ -25,13 +25,6 @@ export const POLL_INTERVAL_MS = 20_000;
 export const TICK_INTERVAL_MS = 5_000;
 
 /**
- * Maximum age of a finish allowed to render in the strip: 7 days.
- * Mirrors the server cutoff in worker/routes/recent-finishes.js and also drops
- * entries that cross the 7-day mark while a lobby tab stays open between polls.
- */
-export const MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
-
-/**
  * "just now" / "42s ago" / "7m ago" / "3h ago" / "2d ago".
  *
  * A negative age (device clock ahead of the server) prints "just now" rather
@@ -79,8 +72,7 @@ export function formatPoints(points) {
  * Age is measured as the server saw it (`generated_at` − `played_at`) plus
  * however long the payload has been sitting in the client since. That keeps the
  * labels honest on a device with a skewed clock while still letting them tick
- * up between fetches. Entries older than `MAX_AGE_MS` (7 days) are excluded so
- * stale history can never render.
+ * up between fetches.
  *
  * @param {object} payload      Response body.
  * @param {number} elapsedMs    Local milliseconds since the payload arrived.
@@ -90,15 +82,12 @@ export function toFeedRows(payload, elapsedMs = 0) {
   const generatedAt = Date.parse(payload?.generated_at ?? "");
   const since = Number.isFinite(elapsedMs) && elapsedMs > 0 ? elapsedMs : 0;
 
-  const rows = [];
-  for (const f of finishes) {
+  return finishes.map((f) => {
     const playedAt = Date.parse(f?.played_at ?? "");
     const serverAge = Number.isFinite(generatedAt) && Number.isFinite(playedAt)
       ? generatedAt - playedAt
       : NaN;
-    const ageMs = serverAge + since;
-    if (Number.isFinite(ageMs) && ageMs > MAX_AGE_MS) continue;
-    rows.push({
+    return {
       // A finish with no username is an anonymous racer. "Guest" is the label
       // the race screen already uses for one (public/main.js), so the feed
       // matches it rather than inventing a second word for the same thing.
@@ -107,10 +96,9 @@ export function toFeedRows(payload, elapsedMs = 0) {
       difficulty: f?.difficulty ?? "",
       ppm: formatPpm(f?.ppm),
       points: formatPoints(f?.points),
-      ago: formatAgo(ageMs),
-    });
-  }
-  return rows;
+      ago: formatAgo(serverAge + since),
+    };
+  });
 }
 
 // --- DOM -------------------------------------------------------------------
@@ -194,7 +182,6 @@ export function renderFeed(listEl, rows, { doc = listEl?.ownerDocument } = {}) {
  *
  * @param {object} opts
  * @param {Element} opts.listEl      <ul> the rows go into.
- * @param {Element} [opts.emptyEl]   Shown instead when there is nothing to list.
  * @param {Element} [opts.sectionEl] Hidden while the endpoint is unreachable or
  *   when there are no recent finishes to show.
  * @param {() => Promise<object>} opts.fetchFeed
@@ -206,7 +193,6 @@ export function renderFeed(listEl, rows, { doc = listEl?.ownerDocument } = {}) {
  */
 export function createRecentFinishesFeed({
   listEl,
-  emptyEl,
   sectionEl,
   fetchFeed,
   isActive = () => true,
@@ -225,17 +211,11 @@ export function createRecentFinishesFeed({
 
   const paint = render ?? ((rows) => {
     renderFeed(listEl, rows);
-    const empty = rows.length === 0;
-    if (emptyEl) emptyEl.classList.toggle("hidden", !empty);
-    if (listEl) listEl.classList.toggle("hidden", empty);
   });
 
   function draw() {
     if (!payload) return;
     const rows = toFeedRows(payload, now() - fetchedAt);
-    // Keep the entire strip hidden when there are no recent finishes within the
-    // 7-day window — and restore it automatically if a later poll brings fresh
-    // activity (or recovers from a failed first load).
     sectionEl?.classList.toggle("hidden", rows.length === 0);
     paint(rows);
   }
@@ -299,7 +279,6 @@ export function mountRecentFinishes(doc = document) {
   const sectionEl = doc.getElementById("recent-finishes");
   const listEl = doc.getElementById("recent-finishes-list");
   if (!sectionEl || !listEl) return null;
-  const emptyEl = doc.getElementById("recent-finishes-empty");
   const lobbyEl = doc.getElementById("lobby");
 
   // One definition of "the strip is worth feeding", used by the timers and by
@@ -311,7 +290,6 @@ export function mountRecentFinishes(doc = document) {
 
   const feed = createRecentFinishesFeed({
     listEl,
-    emptyEl,
     sectionEl,
     fetchFeed: async () => {
       // Six rows, not the endpoint's default eight: the strip has to stay a

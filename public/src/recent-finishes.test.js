@@ -18,7 +18,6 @@ import {
   mountRecentFinishes,
   POLL_INTERVAL_MS,
   TICK_INTERVAL_MS,
-  MAX_AGE_MS,
 } from "./recent-finishes.js";
 
 // --- a DOM small enough to run on node --test -------------------------------
@@ -200,54 +199,6 @@ test("toFeedRows survives a malformed payload", () => {
   const rows = toFeedRows({ finishes: [{}] });
   assert.equal(rows[0].name, "Guest");
   assert.equal(rows[0].ago, "just now");
-});
-
-test("toFeedRows keeps finishes at or within 7 days and drops older ones", () => {
-  const generatedMs = Date.UTC(2026, 7, 17, 12, 0, 0);
-  const generated_at = new Date(generatedMs).toISOString();
-  const make = (username, ageMs) => ({
-    username,
-    difficulty: "medium",
-    problems_correct: 10,
-    ppm: 20,
-    points: 5,
-    played_at: new Date(generatedMs - ageMs).toISOString(),
-  });
-
-  const rows = toFeedRows({
-    generated_at,
-    finishes: [
-      make("fresh", 60_000),
-      make("at_boundary", MAX_AGE_MS),
-      make("past_boundary", MAX_AGE_MS + 1),
-      make("stagnant", 113 * 24 * 60 * 60 * 1000),
-    ],
-  });
-  assert.deepEqual(
-    rows.map((r) => r.name),
-    ["fresh", "at_boundary"]
-  );
-  assert.equal(rows[1].ago, "7d ago");
-});
-
-test("toFeedRows drops an entry once client elapsed time pushes it past 7 days", () => {
-  const generatedMs = Date.UTC(2026, 7, 17, 12, 0, 0);
-  const payload = {
-    generated_at: new Date(generatedMs).toISOString(),
-    finishes: [
-      {
-        username: "expiring",
-        difficulty: "easy",
-        problems_correct: 10,
-        ppm: 25,
-        points: 4,
-        played_at: new Date(generatedMs - (MAX_AGE_MS - 3_000)).toISOString(),
-      },
-    ],
-  };
-
-  assert.equal(toFeedRows(payload, 3_000).length, 1);
-  assert.equal(toFeedRows(payload, 3_001).length, 0);
 });
 
 // --- rendering -------------------------------------------------------------
@@ -503,21 +454,13 @@ test("a strip hidden by a failed first poll comes back when one succeeds", async
 
 test("empty recent finishes keep the strip hidden until a recent finish arrives", async () => {
   const sectionEl = fakeElement("section");
-  const generatedMs = Date.UTC(2026, 7, 17, 12, 0, 0);
-  let nextPayload = {
-    generated_at: new Date(generatedMs).toISOString(),
+  sectionEl.classList.add("hidden");
+  const emptyPayload = {
+    generated_at: "2026-08-17T12:00:00.000Z",
     limit: 6,
-    finishes: [
-      {
-        username: "old_racer",
-        difficulty: "medium",
-        problems_correct: 10,
-        ppm: 20,
-        points: 5,
-        played_at: new Date(generatedMs - (MAX_AGE_MS + 60_000)).toISOString(),
-      },
-    ],
+    finishes: [],
   };
+  let nextPayload = emptyPayload;
 
   const h = harness({
     sectionEl,
@@ -528,42 +471,13 @@ test("empty recent finishes keep the strip hidden until a recent finish arrives"
   assert.equal(sectionEl.classList.contains("hidden"), true);
   assert.deepEqual(h.painted[0], []);
 
-  nextPayload = { generated_at: new Date(generatedMs).toISOString(), limit: 6, finishes: [] };
-  await h.feed.refresh();
-  assert.equal(sectionEl.classList.contains("hidden"), true);
-
   nextPayload = PAYLOAD;
   await h.feed.refresh();
   assert.equal(sectionEl.classList.contains("hidden"), false);
   assert.equal(h.painted.at(-1).length, 2);
-});
 
-test("the strip hides itself when its last row ages past 7 days on a tick", async () => {
-  const sectionEl = fakeElement("section");
-  const generatedMs = Date.UTC(2026, 7, 17, 12, 0, 0);
-  const h = harness({
-    sectionEl,
-    fetchFeed: async () => ({
-      generated_at: new Date(generatedMs).toISOString(),
-      limit: 6,
-      finishes: [
-        {
-          username: "almost_old",
-          difficulty: "easy",
-          problems_correct: 10,
-          ppm: 25,
-          points: 4,
-          played_at: new Date(generatedMs - (MAX_AGE_MS - 4_000)).toISOString(),
-        },
-      ],
-    }),
-  });
-
-  await h.feed.init();
-  assert.equal(sectionEl.classList.contains("hidden"), false);
-
-  h.clock.t += 5_000;
-  h.timers.fire(TICK_INTERVAL_MS);
+  nextPayload = emptyPayload;
+  await h.feed.refresh();
   assert.equal(sectionEl.classList.contains("hidden"), true);
   assert.deepEqual(h.painted.at(-1), []);
 });
@@ -587,9 +501,9 @@ test("stop clears both timers", async () => {
 /** A lobby page with the strip's elements on it, plus a stubbed endpoint. */
 function mountHarness() {
   const doc = fakeDocument();
-  doc.addElement("recent-finishes", "section");
+  const sectionEl = doc.addElement("recent-finishes", "section");
+  sectionEl.classList.add("hidden");
   doc.addElement("recent-finishes-list", "ul");
-  doc.addElement("recent-finishes-empty", "p");
   const lobbyEl = doc.addElement("lobby", "div");
 
   const realFetch = globalThis.fetch;
@@ -650,8 +564,8 @@ test("returning to the lobby refreshes and paints the rows", async () => {
     assert.equal(h.state.calls, afterMount + 1);
     assert.equal(h.doc.getElementById("recent-finishes-list").children.length, 2);
     assert.equal(
-      h.doc.getElementById("recent-finishes-empty").classList.contains("hidden"),
-      true
+      h.doc.getElementById("recent-finishes").classList.contains("hidden"),
+      false
     );
   } finally {
     feed?.stop();

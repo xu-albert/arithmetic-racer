@@ -9,7 +9,7 @@
 
 import { describe, it, expect, beforeEach } from "vitest";
 import { env, SELF } from "cloudflare:test";
-import { handleRecentFinishes, parseFeedLimit, MAX_AGE_MS } from "./recent-finishes.js";
+import { handleRecentFinishes, parseFeedLimit } from "./recent-finishes.js";
 import { computePoints } from "../race-score.js";
 
 // --- helpers ---------------------------------------------------------------
@@ -178,22 +178,22 @@ describe("eligibility", () => {
     await seedRace({
       user_id: "u-fresh",
       device_id: "d-fresh",
-      played_at: fixedNow - 2 * 24 * 60 * 60 * 1000,
+      played_at: Date.UTC(2026, 7, 15, 12, 0, 0),
     });
     await seedRace({
       user_id: "u-edge",
       device_id: "d-edge",
-      played_at: fixedNow - MAX_AGE_MS,
+      played_at: Date.UTC(2026, 7, 10, 12, 0, 0),
     });
     await seedRace({
       user_id: "u-past",
       device_id: "d-past",
-      played_at: fixedNow - MAX_AGE_MS - 1,
+      played_at: Date.UTC(2026, 7, 10, 11, 59, 59, 999),
     });
     await seedRace({
       user_id: "u-stale",
       device_id: "d-stale",
-      played_at: fixedNow - 113 * 24 * 60 * 60 * 1000,
+      played_at: Date.UTC(2026, 3, 26, 12, 0, 0),
     });
 
     const body = await getFeed("", { now: () => fixedNow });

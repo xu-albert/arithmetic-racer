@@ -70,7 +70,7 @@ const MAX_LIMIT = 25;
  * Older entries are excluded so the liveness strip never surfaces stagnant
  * history from months ago.
  */
-export const MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 /**
  * Newest eligible finishes within the recency window.
