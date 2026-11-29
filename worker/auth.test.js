@@ -10,7 +10,8 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { env } from "cloudflare:test";
-import { getAuth } from "./auth.js";
+import { getAuth, getAuthInstance, _resetAuthCache } from "./auth.js";
+import { readSessionUser, _setTestUserId } from "./session.js";
 
 const ORIGIN = "http://localhost";
 const EMAIL = "victim@gmail.com";
@@ -415,5 +416,115 @@ describe("Google sign-in that must keep working", { timeout: PASSWORD_TEST_TIMEO
 
     const { res } = await signInWithPassword();
     expect(res.status).toBe(200);
+  });
+});
+
+describe("getAuthInstance isolate cache, BETTER_AUTH_URL, and trustedOrigins", () => {
+  afterEach(() => {
+    _resetAuthCache();
+    _setTestUserId(null);
+  });
+
+  it("reuses one cached instance across requests with the same bindings and secrets", () => {
+    _resetAuthCache();
+    const first = getAuthInstance({ ...authEnv });
+    const second = getAuthInstance({ ...authEnv });
+    expect(second).toBe(first);
+  });
+
+  it("rebuilds the cached instance when DB, BETTER_AUTH_SECRET, or BETTER_AUTH_URL changes", () => {
+    _resetAuthCache();
+    const base = getAuthInstance({ ...authEnv });
+
+    const diffSecret = getAuthInstance({ ...authEnv, BETTER_AUTH_SECRET: "different-secret-0123456789abcdef" });
+    expect(diffSecret).not.toBe(base);
+
+    const diffUrl = getAuthInstance({ ...authEnv, BETTER_AUTH_URL: "https://arithmeticracer.com" });
+    expect(diffUrl).not.toBe(diffSecret);
+
+    const fakeDb = { batch: () => {}, exec: () => {}, prepare: () => {} };
+    const diffDb = getAuthInstance({ ...authEnv, BETTER_AUTH_URL: "https://arithmeticracer.com", DB: fakeDb });
+    expect(diffDb).not.toBe(diffUrl);
+  });
+
+  it("does not corrupt the cached instance when auth construction throws for a new env", () => {
+    _resetAuthCache();
+    const valid = getAuthInstance({ ...authEnv });
+    const failingEnv = { ...authEnv, BETTER_AUTH_SECRET: "other-secret-0123456789abcdef" };
+    const failingFactory = () => {
+      throw new Error("auth init failed");
+    };
+
+    expect(() => getAuthInstance(failingEnv, failingFactory)).toThrow("auth init failed");
+    expect(() => getAuthInstance(failingEnv, failingFactory)).toThrow("auth init failed");
+    expect(getAuthInstance({ ...authEnv })).toBe(valid);
+  });
+
+  it("emits no Better Auth Base URL warning on cold-start session lookup when BETTER_AUTH_URL is set", async () => {
+    _resetAuthCache();
+    _setTestUserId(null);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const prodEnv = { ...authEnv, BETTER_AUTH_URL: "https://arithmeticracer.com" };
+      const user = await readSessionUser(new Request("https://arithmeticracer.com/api/me"), prodEnv);
+      expect(user).toBeNull();
+      const baseUrlWarnings = warn.mock.calls.filter((args) =>
+        args.some((arg) => String(arg).includes("Base URL could not be determined")),
+      );
+      expect(baseUrlWarnings).toEqual([]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("trusts only production origins in production and rejects preview, localhost, and untrusted origins", async () => {
+    const prodAuth = getAuth({ ...authEnv, BETTER_AUTH_URL: "https://arithmeticracer.com" });
+    const ctx = await prodAuth.$context;
+
+    expect(ctx.isTrustedOrigin("https://arithmeticracer.com")).toBe(true);
+    expect(ctx.isTrustedOrigin("https://arithmetic-racer.albertwxu.workers.dev")).toBe(true);
+    expect(ctx.isTrustedOrigin("https://arithmetic-racer-preview.albertwxu.workers.dev")).toBe(false);
+    expect(ctx.isTrustedOrigin("http://localhost")).toBe(false);
+    expect(ctx.isTrustedOrigin("http://localhost:8787")).toBe(false);
+    expect(ctx.isTrustedOrigin("https://evil.example")).toBe(false);
+  });
+
+  it("trusts only the preview origin in preview and rejects production, localhost, and untrusted origins", async () => {
+    const previewAuth = getAuth({
+      ...authEnv,
+      BETTER_AUTH_URL: "https://arithmetic-racer-preview.albertwxu.workers.dev",
+    });
+    const ctx = await previewAuth.$context;
+
+    expect(ctx.isTrustedOrigin("https://arithmetic-racer-preview.albertwxu.workers.dev")).toBe(true);
+    expect(ctx.isTrustedOrigin("https://arithmeticracer.com")).toBe(false);
+    expect(ctx.isTrustedOrigin("https://arithmetic-racer.albertwxu.workers.dev")).toBe(false);
+    expect(ctx.isTrustedOrigin("http://localhost")).toBe(false);
+    expect(ctx.isTrustedOrigin("http://localhost:8787")).toBe(false);
+    expect(ctx.isTrustedOrigin("https://evil.example")).toBe(false);
+  });
+
+  it("trusts only localhost origins when BETTER_AUTH_URL is localhost or unset", async () => {
+    const localAuth = getAuth({ ...authEnv, BETTER_AUTH_URL: "http://localhost:8787" });
+    const localCtx = await localAuth.$context;
+    expect(localCtx.isTrustedOrigin("http://localhost:8787")).toBe(true);
+    expect(localCtx.isTrustedOrigin("http://localhost")).toBe(true);
+    expect(localCtx.isTrustedOrigin("http://127.0.0.1:8787")).toBe(true);
+    expect(localCtx.isTrustedOrigin("https://arithmeticracer.com")).toBe(false);
+    expect(localCtx.isTrustedOrigin("https://arithmetic-racer.albertwxu.workers.dev")).toBe(false);
+    expect(localCtx.isTrustedOrigin("https://arithmetic-racer-preview.albertwxu.workers.dev")).toBe(false);
+    expect(localCtx.isTrustedOrigin("https://evil.example")).toBe(false);
+
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const unsetAuth = getAuth({ ...authEnv, BETTER_AUTH_URL: undefined });
+      const unsetCtx = await unsetAuth.$context;
+      expect(unsetCtx.isTrustedOrigin("http://localhost:8787")).toBe(true);
+      expect(unsetCtx.isTrustedOrigin("https://arithmeticracer.com")).toBe(false);
+      expect(unsetCtx.isTrustedOrigin("https://arithmetic-racer-preview.albertwxu.workers.dev")).toBe(false);
+      expect(unsetCtx.isTrustedOrigin("https://evil.example")).toBe(false);
+    } finally {
+      warn.mockRestore();
+    }
   });
 });

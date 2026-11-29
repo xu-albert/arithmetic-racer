@@ -7,7 +7,7 @@
 // lookup. Test files import _setTestUserId to inject a known user id and
 // optional username.
 
-import { getAuth } from "./auth.js";
+import { getAuthInstance } from "./auth.js";
 
 let TEST_USER_ID_OVERRIDE = null;
 let TEST_USERNAME_OVERRIDE = null;
@@ -22,11 +22,6 @@ export function _setTestUserId(id, username = null) {
   TEST_USER_ID_OVERRIDE = id;
   TEST_USERNAME_OVERRIDE = id === null ? null : username;
 }
-
-// Cache the auth instance per-isolate. better-auth construction is non-trivial
-// (kysely, dialect detection, plugin wiring) — initializing once per cold
-// start is plenty for our request volume.
-let _auth = null;
 
 export async function readUserId(request, env) {
   return (await readSessionUser(request, env))?.id ?? null;
@@ -44,9 +39,7 @@ export async function readSessionUser(request, env) {
     return { id: TEST_USER_ID_OVERRIDE, username: TEST_USERNAME_OVERRIDE };
   }
 
-  if (!_auth) _auth = getAuth(env);
-
-  const session = await _auth.api.getSession({ headers: request.headers });
+  const session = await getAuthInstance(env).api.getSession({ headers: request.headers });
   const id = session?.user?.id;
   if (!id) return null;
   return { id, username: session.user.username || null };

@@ -6,7 +6,7 @@ A real-time multiplayer arithmetic race. Players join a lobby, agree on difficul
 
 Solo-vs-bots, accounts and stats, private multiplayer rooms, public Quick Match, and the lobby leaderboards are all on `main`.
 
-Live: https://arithmetic-racer.albertwxu.workers.dev
+Live: https://arithmeticracer.com
 
 ## Local development
 
@@ -14,7 +14,7 @@ Live: https://arithmetic-racer.albertwxu.workers.dev
 npm run dev
 ```
 
-Runs `wrangler dev`. Open http://localhost:8787. Private rooms and Quick Match need `BETTER_AUTH_SECRET` in `.dev.vars` (their admission passes are signed with a key derived from it); the header of `worker/auth.js` lists every variable.
+Runs `wrangler dev`. Open http://localhost:8787. Set `BETTER_AUTH_SECRET` and `BETTER_AUTH_URL=http://localhost:8787` in `.dev.vars` (private rooms and Quick Match sign admission passes from the secret, and the URL overrides production `vars.BETTER_AUTH_URL` in `wrangler.jsonc` so local auth cookies and origin checks work); the header of `worker/auth.js` lists every variable.
 
 ## Tests
 

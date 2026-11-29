@@ -639,12 +639,12 @@ describe("limits", () => {
 
 // What these prove: the handler's own cache-interaction logic — look before
 // doing work, store on a miss, key on the normalized parameters, and never
-// store a rejection. What they do NOT prove is that anything is cached in
-// production. They run against Miniflare's Cache implementation, whose
-// admission rules are not Cloudflare's (Miniflare reads `s-maxage` ahead of
-// `max-age` and only refuses `no-store`/`no-cache`/`private`), and the
-// deployed Worker is on workers.dev where `caches.default` may be inert
-// entirely — see the CACHE_CONTROL comment in leaderboard.js.
+// store a rejection. What they do NOT prove is edge-cache behavior in
+// production: they run against Miniflare's Cache implementation, whose
+// admission rules differ from Cloudflare's (Miniflare reads `s-maxage` ahead
+// of `max-age` and only refuses `no-store`/`no-cache`/`private`), and
+// `caches.default` behavior varies by host — see the CACHE_CONTROL comment in
+// leaderboard.js.
 describe("caching", () => {
   it("the cache spy observes a real board's lookup and store", async () => {
     await seedUser({ id: "u1", username: "ada" });

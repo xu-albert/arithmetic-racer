@@ -15,6 +15,7 @@ export default defineConfig({
         bindings: {
           TEST_MIGRATIONS: migrations,
           BETTER_AUTH_SECRET: "test-better-auth-secret-0123456789",
+          BETTER_AUTH_URL: "http://localhost",
         },
       },
     }),
