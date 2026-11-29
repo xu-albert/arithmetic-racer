@@ -39,11 +39,83 @@ export function createScreenNav({ screens, onLobbyShown, onEnsureLobbyWired } = 
     showScreen(target);
   }
 
+  function goHome() {
+    returnScreen = 'lobby';
+    onEnsureLobbyWired?.();
+    showScreen('lobby');
+  }
+
   return {
     showScreen,
     openProfile,
     closeProfile,
+    goHome,
+    getActiveScreen: activeScreen,
     getCurrentScreen: () => currentScreen,
     getReturnScreen: () => returnScreen,
+  };
+}
+
+/**
+ * Coordinates returning to the home lobby when the header brand link fires
+ * a cancelable `navigate-home` event. Handles SPA teardown (solo race/results,
+ * profile) in place, cleanly quits active rooms before navigating to `/`, and
+ * lets stale `?room=` pages fall through to native `<a href="/">` navigation.
+ */
+export function createHomeNavigator({
+  nav,
+  hasRoomParam,
+  getLobbyHandle,
+  clearLobbyHandle,
+  cleanupRace,
+  cleanupCaptcha,
+  hideInviteModal,
+  refreshLeaderboard,
+  assignLocation,
+  schedule = (fn, ms) => setTimeout(fn, ms),
+} = {}) {
+  let leavingRoom = false;
+
+  return function handleNavigateHome(event) {
+    if (leavingRoom) {
+      event?.preventDefault?.();
+      return;
+    }
+
+    const lobbyHandle = getLobbyHandle?.() ?? null;
+    if (lobbyHandle) {
+      event?.preventDefault?.();
+      leavingRoom = true;
+      cleanupRace?.();
+      cleanupCaptcha?.();
+      hideInviteModal?.();
+      clearLobbyHandle?.();
+      try {
+        lobbyHandle.client.send({ type: 'quit' });
+      } catch {
+        // Socket may already be closed (e.g. refused quick match); still leave.
+      }
+      schedule(() => {
+        lobbyHandle.detach();
+        assignLocation?.('/');
+      }, 100);
+      return;
+    }
+
+    if (hasRoomParam?.()) {
+      // URL still carries ?room= (e.g. room-expired): tear down any stray
+      // overlays and allow native <a href="/"> navigation to clear the URL.
+      cleanupRace?.();
+      cleanupCaptcha?.();
+      hideInviteModal?.();
+      return;
+    }
+
+    event?.preventDefault?.();
+    const wasOnLobby = nav.getActiveScreen() === 'lobby';
+    cleanupRace?.();
+    hideInviteModal?.();
+    nav.goHome();
+    if (!wasOnLobby) refreshLeaderboard?.();
   };
 }

@@ -22,7 +22,7 @@ import { getOrCreateDeviceId, getGuestHandle } from './src/identity.js';
 import { joinMatchmaking } from './src/matchmake-api.js';
 import { mountRecentFinishes } from './src/recent-finishes.js';
 import { renderExpiredScreen } from './src/room-expiry-view.js';
-import { createScreenNav } from './src/screen-nav.js';
+import { createScreenNav, createHomeNavigator } from './src/screen-nav.js';
 
 // Cache of the logged-in user's username — set by the `session-ready`
 // event dispatched by header.js after its /api/me fetch. Saves a duplicate
@@ -123,6 +123,26 @@ const { showScreen } = nav;
 
 document.addEventListener('open-profile', () => nav.openProfile());
 document.addEventListener('close-profile', () => nav.closeProfile());
+document.addEventListener(
+  'navigate-home',
+  createHomeNavigator({
+    nav,
+    hasRoomParam: () => new URLSearchParams(location.search).has('room'),
+    getLobbyHandle: () => lobbyHandle,
+    clearLobbyHandle: () => { lobbyHandle = null; },
+    cleanupRace: () => {
+      if (cleanupRace) { cleanupRace(); cleanupRace = null; }
+    },
+    cleanupCaptcha: () => {
+      if (cleanupCaptcha) { cleanupCaptcha(); cleanupCaptcha = null; }
+    },
+    hideInviteModal: () => {
+      document.getElementById('invite-modal')?.classList.add('hidden');
+    },
+    refreshLeaderboard: () => leaderboardHandle?.refresh(),
+    assignLocation: (url) => location.assign(url),
+  }),
+);
 
 function setDifficulty(diff) {
   selectedDifficulty = diff;

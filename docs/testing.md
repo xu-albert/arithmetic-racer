@@ -407,7 +407,7 @@ curl -s "http://localhost:8787/api/leaderboard?difficulty=medium&period=day"
 | L5 | Finish a **Solo vs Bots** race while signed in | Nothing changes on any board — solo results are never eligible |
 | L6 | Finish a **standard 10-problem** room race while signed out, then navigate to `/` with **no** `?room=` | Nothing changes — anonymous races are never listed. (The length matters: at any other length the row is ineligible anyway, so the row would pass without testing the anonymous rule) |
 | L7 | Load `/?room=<slug>` directly | No leaderboard request is issued (Network tab); the card is not mounted on the room route |
-| L8 | Board with no qualifying races | Empty-state line explains how to qualify; no empty table shell or spinner left behind |
+| L8 | Board with no qualifying races | All-time empty board leaves the status line blank (hidden); bounded windows explain nobody has posted in that window yet; no spinner left behind |
 | L9 | Create a private room, set the race length to something other than 10 (5 is the minimum), finish it while signed in, then navigate to `/` | Nothing appears on any board. PPM is not comparable across race lengths, so only the standard 10-problem race is ranked — the blurb on the card says so |
 
 L4 and L6 say *navigate to `/`* rather than "click Play again" on purpose. Entering a room

@@ -8,7 +8,7 @@
 //
 // Decoupling rule: this module MUST NOT import from auth.js or profile.js.
 // User actions are dispatched as document-level CustomEvents:
-//   open-signup, open-signin, open-profile, request-signout
+//   open-signup, open-signin, open-profile, request-signout, navigate-home
 // We listen for `auth-changed` to re-fetch and re-render.
 
 import { getMe, getStatsByDevice } from "./stats-api.js";
@@ -19,13 +19,26 @@ import { getOrCreateDeviceId } from "./identity.js";
 function renderShell(host) {
   host.innerHTML = `
     <div class="hdr">
-      <div class="hdr__brand">Arithmetic Racer</div>
+      <a class="hdr__brand" id="hdr-brand" href="/">Arithmetic Racer</a>
       <div class="hdr__cta" id="hdr-cta"></div>
       <div class="hdr__pills">
         <div class="hdr__pill" id="hdr-pill-races">0 Races</div>
       </div>
     </div>
   `;
+  const brandEl = host.querySelector("#hdr-brand");
+  if (brandEl) {
+    brandEl.addEventListener("click", (ev) => {
+      // Let modified / non-primary clicks open "/" natively (e.g. new tab).
+      if (ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) {
+        return;
+      }
+      const navEvent = new CustomEvent("navigate-home", { cancelable: true });
+      if (!document.dispatchEvent(navEvent)) {
+        ev.preventDefault();
+      }
+    });
+  }
 }
 
 function setPills(host, racesCount) {
