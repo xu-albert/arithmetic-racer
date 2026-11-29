@@ -434,7 +434,7 @@ the missing-column fallback a migration-lagging deploy hits.
 
 `/admin/?token=…` is where contact messages and bug reports are actually read.
 The notification email in `worker/routes/contact.js` has never fired in
-production — neither `LOOPS_TEMPLATE_CONTACT` nor `CONTACT_EMAIL` is configured
+production — `CONTACT_EMAIL` is not configured
 on the Worker — so treat that path as decoration and the D1 row plus the
 dashboard as the delivery guarantee.
 

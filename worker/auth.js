@@ -20,10 +20,9 @@
 // Required env vars (declared in wrangler.jsonc / .dev.vars):
 //   GOOGLE_CLIENT_ID         — Google OAuth client id
 //   GOOGLE_CLIENT_SECRET     — Google OAuth client secret
-//   LOOPS_API_KEY            — Loops API key (optional — email no-ops without it)
-//   LOOPS_TEMPLATE_WELCOME   — transactionalId for the welcome template
-//   LOOPS_TEMPLATE_RESET     — transactionalId for the password-reset template
-//                              (template must declare a `resetUrl` variable)
+//   RESEND_API_KEY           — Resend API key (optional — email no-ops without it)
+//   EMAIL_FROM               — optional sender override (defaults to
+//                              "Arithmetic Racer <noreply@arithmeticracer.com>")
 //   BETTER_AUTH_SECRET       — random 32+ byte secret used by better-auth; also
 //                              the root of the room admission-pass key
 //                              (server/admission-pass.js), so private rooms
@@ -131,9 +130,8 @@ function sameAuthEnv(a, b) {
     && a.BETTER_AUTH_URL === b.BETTER_AUTH_URL
     && a.GOOGLE_CLIENT_ID === b.GOOGLE_CLIENT_ID
     && a.GOOGLE_CLIENT_SECRET === b.GOOGLE_CLIENT_SECRET
-    && a.LOOPS_API_KEY === b.LOOPS_API_KEY
-    && a.LOOPS_TEMPLATE_WELCOME === b.LOOPS_TEMPLATE_WELCOME
-    && a.LOOPS_TEMPLATE_RESET === b.LOOPS_TEMPLATE_RESET
+    && a.RESEND_API_KEY === b.RESEND_API_KEY
+    && a.EMAIL_FROM === b.EMAIL_FROM
   );
 }
 
@@ -144,9 +142,8 @@ function snapshotAuthEnv(env) {
     BETTER_AUTH_URL: env.BETTER_AUTH_URL,
     GOOGLE_CLIENT_ID: env.GOOGLE_CLIENT_ID,
     GOOGLE_CLIENT_SECRET: env.GOOGLE_CLIENT_SECRET,
-    LOOPS_API_KEY: env.LOOPS_API_KEY,
-    LOOPS_TEMPLATE_WELCOME: env.LOOPS_TEMPLATE_WELCOME,
-    LOOPS_TEMPLATE_RESET: env.LOOPS_TEMPLATE_RESET,
+    RESEND_API_KEY: env.RESEND_API_KEY,
+    EMAIL_FROM: env.EMAIL_FROM,
   };
 }
 

@@ -74,7 +74,6 @@ function testEnv(overrides = {}) {
   const counts = new Map();
   return {
     ...env,
-    LOOPS_TEMPLATE_CONTACT: "contact-notification",
     CONTACT_EMAIL: "owner@example.test",
     CONTACT_IP_LIMIT: {
       limit: async ({ key }) => {
@@ -158,36 +157,52 @@ describe("POST /api/contact — persistence", () => {
 });
 
 describe("POST /api/contact — email notification", () => {
-  it("emails a notification when configured", async () => {
+  it("emails a notification when CONTACT_EMAIL is configured", async () => {
     const sendMail = vi.fn().mockResolvedValue({ ok: true });
     await handleContact(post({ message: "ping" }), testEnv(), { sendMail });
     expect(sendMail).toHaveBeenCalledTimes(1);
+    expect(sendMail.mock.calls[0][1]).toEqual({
+      to: "owner@example.test",
+      kind: "general",
+      hasEmail: false,
+    });
   });
 
   it("still succeeds and still stores when the email fails", async () => {
-    // The row is the durable record; mail is only a notification. A Loops
+    // The row is the durable record; mail is only a notification. A Resend
     // outage must not lose the user's message or show them an error.
-    const sendMail = vi.fn().mockRejectedValue(new Error("loops down"));
+    const sendMail = vi.fn().mockRejectedValue(new Error("resend down"));
     const res = await handleContact(post({ message: "ping" }), testEnv(), { sendMail });
     expect(res.status).toBe(200);
     expect(await rows()).toHaveLength(1);
   });
 
-  it("skips the notification entirely when it is not configured", async () => {
+  it("skips the notification entirely when CONTACT_EMAIL is not configured", async () => {
     const sendMail = vi.fn();
-    const e = testEnv({ LOOPS_TEMPLATE_CONTACT: undefined, CONTACT_EMAIL: undefined });
+    const e = testEnv({ CONTACT_EMAIL: undefined });
     const res = await handleContact(post({ message: "ping" }), e, { sendMail });
     expect(res.status).toBe(200);
     expect(sendMail).not.toHaveBeenCalled();
     expect(await rows()).toHaveLength(1);
   });
 
-  it("does not put the submitted message body in the notification email", async () => {
-    // The notification goes to an inbox; the message itself may contain
-    // personal data and belongs in the admin dashboard behind the token.
+  it("does not put the submitted message body or submitter email in the notification", async () => {
+    // The notification goes to an inbox; the message and submitter address may
+    // contain personal data and belong in the admin dashboard behind the token.
     const sendMail = vi.fn().mockResolvedValue({ ok: true });
-    await handleContact(post({ message: "my secret situation" }), testEnv(), { sendMail });
-    expect(JSON.stringify(sendMail.mock.calls[0])).not.toContain("my secret situation");
+    await handleContact(
+      post({ message: "my secret situation", email: "reporter@example.com", kind: "deletion" }),
+      testEnv(),
+      { sendMail }
+    );
+    expect(sendMail.mock.calls[0][1]).toEqual({
+      to: "owner@example.test",
+      kind: "deletion",
+      hasEmail: true,
+    });
+    const serialized = JSON.stringify(sendMail.mock.calls[0][1]);
+    expect(serialized).not.toContain("my secret situation");
+    expect(serialized).not.toContain("reporter@example.com");
   });
 });
 
@@ -317,7 +332,7 @@ describe("POST /api/contact — bug reports", () => {
   it("still stores the report when the notification email fails", async () => {
     // The row is the durable record — and in this deployment it is the only
     // one, since the notification is not configured in production at all.
-    const sendMail = vi.fn().mockRejectedValue(new Error("loops down"));
+    const sendMail = vi.fn().mockRejectedValue(new Error("resend down"));
     const res = await handleContact(
       post(bugBody(), { "user-agent": CHROME_MAC }),
       testEnv(),
@@ -327,14 +342,16 @@ describe("POST /api/contact — bug reports", () => {
     expect(await rows()).toHaveLength(1);
   });
 
-  it("does not put the report text in the notification email", async () => {
+  it("does not put the report text or submitter email in the notification email", async () => {
     const sendMail = vi.fn().mockResolvedValue({ ok: true });
     await handleContact(
-      post(bugBody({ what_happened: "my secret situation" })),
+      post(bugBody({ what_happened: "my secret situation", email: "bugreporter@example.com" })),
       testEnv(),
       { sendMail }
     );
-    expect(JSON.stringify(sendMail.mock.calls[0])).not.toContain("my secret situation");
+    const serialized = JSON.stringify(sendMail.mock.calls[0][1]);
+    expect(serialized).not.toContain("my secret situation");
+    expect(serialized).not.toContain("bugreporter@example.com");
   });
 });
 

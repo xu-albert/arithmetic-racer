@@ -5,7 +5,7 @@
 // services are stubbed. Google's token endpoint answers with an id_token
 // carrying whatever identity the test chooses, which better-auth 1.6.9 decodes
 // without verifying (a code-flow token comes straight from Google over TLS).
-// Loops records the emails it is asked to send, which is how a test reads the
+// Resend records the emails it is asked to send, which is how a test reads the
 // reset link out of the owner's inbox.
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
@@ -20,7 +20,6 @@ const NEW_PASSWORD = "owner-password-456";
 const GOOGLE_SUB = "google-sub-victim";
 const STRANGER_SUB = "google-sub-stranger";
 const GOOGLE_RETURN_URL = "/?auth=google";
-const RESET_TEMPLATE = "test-reset-template";
 // Every password hash or check is a scrypt run of well over a second under
 // workerd, so a test that signs up, resets and signs in twice outlasts
 // vitest's 5s default.
@@ -32,15 +31,14 @@ const authEnv = {
   BETTER_AUTH_SECRET: "test-secret-test-secret-test-secret-0123",
   GOOGLE_CLIENT_ID: "test-client-id",
   GOOGLE_CLIENT_SECRET: "test-client-secret",
-  LOOPS_API_KEY: "test-loops-key",
-  LOOPS_TEMPLATE_WELCOME: "test-welcome-template",
-  LOOPS_TEMPLATE_RESET: RESET_TEMPLATE,
+  RESEND_API_KEY: "test-resend-key",
+  EMAIL_FROM: "Arithmetic Racer <noreply@arithmeticracer.com>",
 };
 
 let auth;
 // The identity Google's stubbed token endpoint vouches for next.
 let googleIdentity;
-// Every email the stubbed Loops endpoint was asked to send.
+// Every email the stubbed Resend endpoint was asked to send.
 let emails;
 
 beforeEach(async () => {
@@ -53,9 +51,9 @@ beforeEach(async () => {
   emails = [];
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const url = input instanceof Request ? input.url : String(input);
-    if (url === "https://app.loops.so/api/v1/transactional") {
+    if (url === "https://api.resend.com/emails") {
       emails.push(JSON.parse(init.body));
-      return Response.json({ success: true });
+      return Response.json({ id: "email_test_123" });
     }
     if (!url.startsWith("https://oauth2.googleapis.com/token")) {
       throw new Error(`unexpected outbound fetch: ${url}`);
@@ -183,8 +181,11 @@ async function resetPassword() {
     body: { email: EMAIL, redirectTo: `${ORIGIN}/reset-password.html` },
   });
   expect(request.status).toBe(200);
-  const email = emails.findLast((e) => e.transactionalId === RESET_TEMPLATE && e.email === EMAIL);
-  const token = new URL(email.dataVariables.resetUrl).pathname.split("/").pop();
+  const email = emails.findLast((e) => e.to === EMAIL && /reset/i.test(e.subject));
+  expect(email).toBeDefined();
+  const resetUrlMatch = email.text.match(/https?:\/\/\S+/);
+  expect(resetUrlMatch).not.toBeNull();
+  const token = new URL(resetUrlMatch[0]).pathname.split("/").pop();
 
   const res = await call("/reset-password", {
     method: "POST",
@@ -445,6 +446,21 @@ describe("getAuthInstance isolate cache, BETTER_AUTH_URL, and trustedOrigins", (
     const fakeDb = { batch: () => {}, exec: () => {}, prepare: () => {} };
     const diffDb = getAuthInstance({ ...authEnv, BETTER_AUTH_URL: "https://arithmeticracer.com", DB: fakeDb });
     expect(diffDb).not.toBe(diffUrl);
+  });
+
+  it("rebuilds the cached instance when RESEND_API_KEY or EMAIL_FROM changes", () => {
+    _resetAuthCache();
+    const base = getAuthInstance({ ...authEnv });
+
+    const diffKey = getAuthInstance({ ...authEnv, RESEND_API_KEY: "different-resend-key" });
+    expect(diffKey).not.toBe(base);
+
+    const diffFrom = getAuthInstance({
+      ...authEnv,
+      RESEND_API_KEY: "different-resend-key",
+      EMAIL_FROM: "Arithmetic Racer <custom@arithmeticracer.com>",
+    });
+    expect(diffFrom).not.toBe(diffKey);
   });
 
   it("does not corrupt the cached instance when auth construction throws for a new env", () => {

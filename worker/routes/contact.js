@@ -22,7 +22,7 @@
 // it on the privacy page cannot describe different things.
 
 import { readUserId } from "../session.js";
-import { sendTransactional } from "../email.js";
+import { sendContactNotification } from "../email.js";
 import { allowRequest } from "../rate-limit.js";
 import { isMissingColumnError } from "../db.js";
 import { logError, logWarn, KINDS } from "../logger.js";
@@ -170,7 +170,7 @@ async function insertMessage(env, row) {
  * @param {{ sendMail?: Function }} [deps] Injection seam for tests.
  */
 export async function handleContact(request, env, deps = {}) {
-  const sendMail = deps.sendMail ?? sendTransactional;
+  const sendMail = deps.sendMail ?? sendContactNotification;
 
   let body;
   try {
@@ -256,14 +256,14 @@ export async function handleContact(request, env, deps = {}) {
     return Response.json({ error: "db_error" }, { status: 500 });
   }
 
-  // Notification only. The body is deliberately excluded — it can contain
-  // personal detail and belongs behind the admin token, not in an inbox.
+  // Notification only. The body and submitter email are deliberately excluded —
+  // they can contain personal detail and belong behind the admin token, not in an inbox.
   try {
-    if (env.LOOPS_TEMPLATE_CONTACT && env.CONTACT_EMAIL) {
+    if (env.CONTACT_EMAIL) {
       await sendMail(env, {
-        transactionalId: env.LOOPS_TEMPLATE_CONTACT,
         to: env.CONTACT_EMAIL,
-        dataVariables: { kind, hasEmail: email ? "yes" : "no" },
+        kind,
+        hasEmail: Boolean(email),
       });
     }
   } catch (err) {

@@ -32,7 +32,7 @@ See [`docs/testing.md`](./docs/testing.md) for the full manual test plan — Qui
 - Durable Objects via PartyServer for race rooms (`server/room.js`)
 - D1 (SQLite) for users and race results
 - better-auth for email/password and Google OAuth
-- Loops for transactional email
+- Resend for transactional email (configured via `RESEND_API_KEY` and optional `EMAIL_FROM`, defaulting to `Arithmetic Racer <noreply@arithmeticracer.com>`)
 - Vanilla HTML / CSS / JS frontend, no framework
 
 ## Difficulty reference
