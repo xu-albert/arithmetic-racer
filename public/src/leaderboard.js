@@ -166,11 +166,7 @@ function renderRows(entries) {
 // in css/leaderboard.css, which that shared attribute drags in.
 const LEADERBOARD_HTML = `
   <h3>Leaderboards</h3>
-  <p class="leaderboard__blurb">
-    Fastest single race, by problems per minute. Standard 10-problem
-    multiplayer races only — Solo vs Bots is practice, and a private room set
-    to a different length won't show up here either. Sign in to appear.
-  </p>
+  <p class="leaderboard__blurb">Sign in to appear.</p>
 
   <div class="leaderboard__tabs" role="group" aria-label="Leaderboard difficulty" data-tabs="difficulty">
     ${DIFFICULTIES.map(

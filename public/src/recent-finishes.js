@@ -25,6 +25,13 @@ export const POLL_INTERVAL_MS = 20_000;
 export const TICK_INTERVAL_MS = 5_000;
 
 /**
+ * Maximum age of a finish allowed to render in the strip: 7 days.
+ * Mirrors the server cutoff in worker/routes/recent-finishes.js and also drops
+ * entries that cross the 7-day mark while a lobby tab stays open between polls.
+ */
+export const MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
  * "just now" / "42s ago" / "7m ago" / "3h ago" / "2d ago".
  *
  * A negative age (device clock ahead of the server) prints "just now" rather
@@ -72,7 +79,8 @@ export function formatPoints(points) {
  * Age is measured as the server saw it (`generated_at` − `played_at`) plus
  * however long the payload has been sitting in the client since. That keeps the
  * labels honest on a device with a skewed clock while still letting them tick
- * up between fetches.
+ * up between fetches. Entries older than `MAX_AGE_MS` (7 days) are excluded so
+ * stale history can never render.
  *
  * @param {object} payload      Response body.
  * @param {number} elapsedMs    Local milliseconds since the payload arrived.
@@ -82,12 +90,15 @@ export function toFeedRows(payload, elapsedMs = 0) {
   const generatedAt = Date.parse(payload?.generated_at ?? "");
   const since = Number.isFinite(elapsedMs) && elapsedMs > 0 ? elapsedMs : 0;
 
-  return finishes.map((f) => {
+  const rows = [];
+  for (const f of finishes) {
     const playedAt = Date.parse(f?.played_at ?? "");
     const serverAge = Number.isFinite(generatedAt) && Number.isFinite(playedAt)
       ? generatedAt - playedAt
       : NaN;
-    return {
+    const ageMs = serverAge + since;
+    if (Number.isFinite(ageMs) && ageMs > MAX_AGE_MS) continue;
+    rows.push({
       // A finish with no username is an anonymous racer. "Guest" is the label
       // the race screen already uses for one (public/main.js), so the feed
       // matches it rather than inventing a second word for the same thing.
@@ -96,9 +107,10 @@ export function toFeedRows(payload, elapsedMs = 0) {
       difficulty: f?.difficulty ?? "",
       ppm: formatPpm(f?.ppm),
       points: formatPoints(f?.points),
-      ago: formatAgo(serverAge + since),
-    };
-  });
+      ago: formatAgo(ageMs),
+    });
+  }
+  return rows;
 }
 
 // --- DOM -------------------------------------------------------------------
@@ -183,7 +195,8 @@ export function renderFeed(listEl, rows, { doc = listEl?.ownerDocument } = {}) {
  * @param {object} opts
  * @param {Element} opts.listEl      <ul> the rows go into.
  * @param {Element} [opts.emptyEl]   Shown instead when there is nothing to list.
- * @param {Element} [opts.sectionEl] Hidden while the endpoint is unreachable.
+ * @param {Element} [opts.sectionEl] Hidden while the endpoint is unreachable or
+ *   when there are no recent finishes to show.
  * @param {() => Promise<object>} opts.fetchFeed
  * @param {() => boolean} [opts.isActive] False while the lobby is off-screen.
  * @param {() => number} [opts.now]
@@ -219,7 +232,12 @@ export function createRecentFinishesFeed({
 
   function draw() {
     if (!payload) return;
-    paint(toFeedRows(payload, now() - fetchedAt));
+    const rows = toFeedRows(payload, now() - fetchedAt);
+    // Keep the entire strip hidden when there are no recent finishes within the
+    // 7-day window — and restore it automatically if a later poll brings fresh
+    // activity (or recovers from a failed first load).
+    sectionEl?.classList.toggle("hidden", rows.length === 0);
+    paint(rows);
   }
 
   async function refresh() {
@@ -229,10 +247,6 @@ export function createRecentFinishesFeed({
     try {
       payload = await fetchFeed();
       fetchedAt = now();
-      // Hiding on a failed first load is recoverable, not terminal: a later
-      // poll that succeeds puts the strip back rather than painting rows into a
-      // section that is display:none for the rest of the page session.
-      sectionEl?.classList.remove("hidden");
       draw();
     } catch (err) {
       // The strip is decoration on a game lobby: a failed poll leaves the last

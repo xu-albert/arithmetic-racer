@@ -15,6 +15,9 @@
 //   suspect = 0                          — not flagged (bounds cleared, and any
 //                                          captcha challenge passed).
 //   finished = 1 AND finish_time_ms > 0  — there is a finish to report.
+//   played_at >= now - 7 days            — recent activity only; stagnant races
+//                                          older than a week are dropped so the
+//                                          strip never reads like dead history.
 //
 // `room_id IS NOT NULL` is the load-bearing one. Solo / Quickplay results are
 // *self-reported*: POST /api/race-result stores whatever the browser sends,
@@ -40,7 +43,7 @@
 //
 // A leaderboard excludes them: there is nothing to put in the name column, and
 // signing in is how a racer opts into being *ranked*. A liveness feed is the
-// opposite case. Most alpha traffic is anonymous, so excluding anon rows would
+// opposite case. Most beta traffic is anonymous, so excluding anon rows would
 // make the feed report far less activity than actually happened — it would lie
 // in the exact direction the feed exists to answer. So an anon finish is listed
 // with no name and the client prints "Guest", which is already how the game
@@ -63,13 +66,20 @@ const DEFAULT_LIMIT = 8;
 const MAX_LIMIT = 25;
 
 /**
- * Newest eligible finishes.
+ * Maximum age of a finish shown in the "who's racing" strip: 7 days.
+ * Older entries are excluded so the liveness strip never surfaces stagnant
+ * history from months ago.
+ */
+export const MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * Newest eligible finishes within the recency window.
  *
  * `ORDER BY played_at DESC, id DESC` matches idx_race_results_played_at
- * (migration 0004), so this walks that index newest-first and stops at LIMIT
- * rather than scanning the table; no new index is needed for the feed. `id` is
- * the tiebreak purely so two races stamped in the same millisecond come back
- * in a stable order.
+ * (migration 0004), so this walks that index newest-first and stops at either
+ * the cutoff or LIMIT rather than scanning the table; no new index is needed
+ * for the feed. `id` is the tiebreak purely so two races stamped in the same
+ * millisecond come back in a stable order.
  *
  * PPM is derived (problems_correct / minutes) from columns that predate 0009,
  * so the headline number survives even when `points` does not — see
@@ -93,6 +103,7 @@ const feedSql = (pointsExpr) => `
      AND r.suspect = 0
      AND r.finished = 1
      AND r.finish_time_ms > 0
+     AND r.played_at >= ?
    ORDER BY r.played_at DESC, r.id DESC
    LIMIT ?
 `;
@@ -107,9 +118,9 @@ const feedSql = (pointsExpr) => `
  * NULL for the column instead, which the response already models as "not
  * scored", so the feed keeps showing names, difficulties, PPM and timestamps.
  */
-async function selectFinishes(env, limit) {
+async function selectFinishes(env, cutoffMs, limit) {
   const run = (pointsExpr) =>
-    db(env).prepare(feedSql(pointsExpr)).bind(limit).all();
+    db(env).prepare(feedSql(pointsExpr)).bind(cutoffMs, limit).all();
   try {
     const { results } = await run("r.points");
     return results ?? [];
@@ -132,11 +143,13 @@ export function parseFeedLimit(raw) {
   return Math.min(n, MAX_LIMIT);
 }
 
-export async function handleRecentFinishes(request, env) {
+export async function handleRecentFinishes(request, env, { now = Date.now } = {}) {
   const url = new URL(request.url);
   const limit = parseFeedLimit(url.searchParams.get("limit"));
+  const nowMs = now();
+  const cutoffMs = nowMs - MAX_AGE_MS;
 
-  const rows = await selectFinishes(env, limit);
+  const rows = await selectFinishes(env, cutoffMs, limit);
 
   const finishes = rows.map((r) => ({
     // NULL for an anonymous racer, and also for a signed-in account that has
@@ -156,7 +169,7 @@ export async function handleRecentFinishes(request, env) {
   return Response.json({
     // The client computes "3m ago" against this rather than its own clock, so a
     // skewed device does not print a finish from the future.
-    generated_at: new Date(Date.now()).toISOString(),
+    generated_at: new Date(nowMs).toISOString(),
     limit,
     finishes,
   });

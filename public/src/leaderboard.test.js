@@ -575,3 +575,17 @@ test("a failed load says so instead of leaving another tier's rows up", async ()
     fetches.restore();
   }
 });
+
+test("mounted leaderboard template omits the removed explainer copy and keeps sign-in prompt", async () => {
+  const fetches = stubFetch((difficulty, period) => boardResponse(difficulty, period, []));
+  try {
+    const host = fakeHost();
+    mountLeaderboard(host, { difficulty: "medium" });
+    await settle();
+    assert.ok(!host.innerHTML.includes("Fastest single race, by problems per minute."));
+    assert.ok(!host.innerHTML.includes("Solo vs Bots is practice"));
+    assert.ok(host.innerHTML.includes("Sign in to appear."));
+  } finally {
+    fetches.restore();
+  }
+});

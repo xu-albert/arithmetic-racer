@@ -9,7 +9,7 @@
 
 import { describe, it, expect, beforeEach } from "vitest";
 import { env, SELF } from "cloudflare:test";
-import { handleRecentFinishes, parseFeedLimit } from "./recent-finishes.js";
+import { handleRecentFinishes, parseFeedLimit, MAX_AGE_MS } from "./recent-finishes.js";
 import { computePoints } from "../race-score.js";
 
 // --- helpers ---------------------------------------------------------------
@@ -94,10 +94,11 @@ async function seedRace(overrides = {}) {
   return r;
 }
 
-async function getFeed(query = "") {
+async function getFeed(query = "", opts) {
   const res = await handleRecentFinishes(
     new Request(`https://example.test/api/recent-finishes${query}`),
-    env
+    env,
+    opts
   );
   expect(res.status).toBe(200);
   return res.json();
@@ -165,6 +166,48 @@ describe("eligibility", () => {
     const body = await getFeed();
     expect(body.finishes).toHaveLength(1);
     expect(JSON.stringify(body)).not.toContain("secret-badger-mole");
+  });
+
+  it("includes finishes at or within the 7-day cutoff and excludes older ones", async () => {
+    const fixedNow = Date.UTC(2026, 7, 17, 12, 0, 0);
+    await seedUser({ id: "u-fresh", username: "fresh" });
+    await seedUser({ id: "u-edge", username: "on_edge" });
+    await seedUser({ id: "u-past", username: "just_past" });
+    await seedUser({ id: "u-stale", username: "stagnant" });
+
+    await seedRace({
+      user_id: "u-fresh",
+      device_id: "d-fresh",
+      played_at: fixedNow - 2 * 24 * 60 * 60 * 1000,
+    });
+    await seedRace({
+      user_id: "u-edge",
+      device_id: "d-edge",
+      played_at: fixedNow - MAX_AGE_MS,
+    });
+    await seedRace({
+      user_id: "u-past",
+      device_id: "d-past",
+      played_at: fixedNow - MAX_AGE_MS - 1,
+    });
+    await seedRace({
+      user_id: "u-stale",
+      device_id: "d-stale",
+      played_at: fixedNow - 113 * 24 * 60 * 60 * 1000,
+    });
+
+    const body = await getFeed("", { now: () => fixedNow });
+    expect(body.generated_at).toBe(new Date(fixedNow).toISOString());
+    expect(body.finishes.map((f) => f.username)).toEqual(["fresh", "on_edge"]);
+  });
+
+  it("returns an empty feed when all finishes are older than 7 days", async () => {
+    const fixedNow = Date.UTC(2026, 7, 17, 12, 0, 0);
+    await seedRace({ played_at: fixedNow - 107 * 24 * 60 * 60 * 1000 });
+    await seedRace({ played_at: fixedNow - 113 * 24 * 60 * 60 * 1000 });
+
+    const body = await getFeed("", { now: () => fixedNow });
+    expect(body.finishes).toEqual([]);
   });
 });
 
