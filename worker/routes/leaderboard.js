@@ -50,8 +50,7 @@
 // 2.5s is 120 PPM, a rate no ten- or twenty-problem race can reach, from a
 // racer who was not going faster. Ranking across lengths would rank "who picked
 // the shortest race". That is the same argument the difficulty silo rests on,
-// so it gets the same answer — one canonical length, stated in the lobby copy
-// so nobody sets up a five-problem room expecting to appear.
+// so it gets the same answer — one canonical length (`CANONICAL_RACE_LENGTH`).
 
 import { CANONICAL_RACE_LENGTH } from "../race-constants.js";
 import { db, isMissingColumnError } from "../db.js";
