@@ -113,13 +113,13 @@ real bindings:
   asserting on response shape and on what actually landed in `race_results` / `user` /
   `contact_messages`.
 - **Third-party services**: none are exercised in tests, because none are meaningfully
-  integrated in production either. `worker/email.js` (Loops) is unit-tested against its own
-  payload-building logic (`worker/email.test.js`), not a live Loops call. The contact-message
+  integrated in production either. `worker/email.js` (Resend) is unit-tested against its own
+  payload-building logic (`worker/email.test.js`), not a live Resend call. The contact-message
   notification email path documented as dead in `AGENTS.md` ("The admin dashboard is the real
   delivery path") has never fired in production, so there is nothing live to contract-test
   against — the D1 row plus `worker/routes/admin.test.js` is the real integration surface.
   better-auth's Google OAuth and password-reset flows are driven end to end by
-  `worker/auth.test.js`, with only Google's token endpoint and the Loops send endpoint stubbed.
+  `worker/auth.test.js`, with only Google's token endpoint and the Resend send endpoint stubbed.
 - **What's mocked:** no binding; only outbound `fetch` to the third parties above, so no
   test reaches a real backend. `vi.useFakeTimers()` /
   `vi.advanceTimersByTime()` stand in for wall-clock time in `room-winddown.test.js` and
