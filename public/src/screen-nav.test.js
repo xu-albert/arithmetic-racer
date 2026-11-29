@@ -283,6 +283,51 @@ describe('createHomeNavigator — brand link navigation', () => {
     assert.deepEqual(assigned, ['/']);
   });
 
+  test('falls through to native link navigation after the flush completes (e.g. bfcache restore)', () => {
+    const { screens } = makeScreens('lobby-room');
+    const nav = createScreenNav({ screens });
+    nav.showScreen('lobby-room');
+
+    let detached = 0;
+    let cleanedRace = 0;
+    let cleanedCaptcha = 0;
+    let hidModal = 0;
+    const assigned = [];
+    let pendingTimer = null;
+    let lobbyHandle = {
+      client: { send: () => {} },
+      detach: () => { detached++; },
+    };
+
+    const handleHome = createHomeNavigator({
+      nav,
+      hasRoomParam: () => true,
+      getLobbyHandle: () => lobbyHandle,
+      clearLobbyHandle: () => { lobbyHandle = null; },
+      cleanupRace: () => { cleanedRace++; },
+      cleanupCaptcha: () => { cleanedCaptcha++; },
+      hideInviteModal: () => { hidModal++; },
+      assignLocation: (url) => assigned.push(url),
+      schedule: (fn, ms) => { pendingTimer = { fn, ms }; },
+    });
+
+    const ev1 = makeCancelableEvent();
+    handleHome(ev1);
+    assert.equal(ev1.defaultPrevented, true);
+    pendingTimer.fn();
+    assert.equal(detached, 1);
+    assert.deepEqual(assigned, ['/']);
+
+    const evAfterRestore = makeCancelableEvent();
+    handleHome(evAfterRestore);
+    assert.equal(evAfterRestore.defaultPrevented, false);
+    assert.equal(detached, 1);
+    assert.deepEqual(assigned, ['/']);
+    assert.equal(cleanedRace, 2);
+    assert.equal(cleanedCaptcha, 2);
+    assert.equal(hidModal, 2);
+  });
+
   test('still detaches and navigates home when room client.send throws on a closed socket', () => {
     const { screens } = makeScreens('lobby-room');
     const nav = createScreenNav({ screens });

@@ -79,7 +79,8 @@ describe("mountHeader — brand link navigation", () => {
     mountHeader(host);
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await new Promise((r) => setTimeout(r, 0));
     globalThis.document = origDocument;
     globalThis.fetch = origFetch;
     globalThis.localStorage = origLocalStorage;

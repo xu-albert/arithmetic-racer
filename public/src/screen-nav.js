@@ -96,6 +96,7 @@ export function createHomeNavigator({
         // Socket may already be closed (e.g. refused quick match); still leave.
       }
       schedule(() => {
+        leavingRoom = false;
         lobbyHandle.detach();
         assignLocation?.('/');
       }, 100);
