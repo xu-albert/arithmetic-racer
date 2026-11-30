@@ -182,8 +182,8 @@ export function renderFeed(listEl, rows, { doc = listEl?.ownerDocument } = {}) {
  *
  * @param {object} opts
  * @param {Element} opts.listEl      <ul> the rows go into.
- * @param {Element} [opts.emptyEl]   Shown instead when there is nothing to list.
- * @param {Element} [opts.sectionEl] Hidden while the endpoint is unreachable.
+ * @param {Element} [opts.sectionEl] Hidden while the endpoint is unreachable or
+ *   when there are no recent finishes to show.
  * @param {() => Promise<object>} opts.fetchFeed
  * @param {() => boolean} [opts.isActive] False while the lobby is off-screen.
  * @param {() => number} [opts.now]
@@ -193,7 +193,6 @@ export function renderFeed(listEl, rows, { doc = listEl?.ownerDocument } = {}) {
  */
 export function createRecentFinishesFeed({
   listEl,
-  emptyEl,
   sectionEl,
   fetchFeed,
   isActive = () => true,
@@ -212,14 +211,13 @@ export function createRecentFinishesFeed({
 
   const paint = render ?? ((rows) => {
     renderFeed(listEl, rows);
-    const empty = rows.length === 0;
-    if (emptyEl) emptyEl.classList.toggle("hidden", !empty);
-    if (listEl) listEl.classList.toggle("hidden", empty);
   });
 
   function draw() {
     if (!payload) return;
-    paint(toFeedRows(payload, now() - fetchedAt));
+    const rows = toFeedRows(payload, now() - fetchedAt);
+    sectionEl?.classList.toggle("hidden", rows.length === 0);
+    paint(rows);
   }
 
   async function refresh() {
@@ -229,10 +227,6 @@ export function createRecentFinishesFeed({
     try {
       payload = await fetchFeed();
       fetchedAt = now();
-      // Hiding on a failed first load is recoverable, not terminal: a later
-      // poll that succeeds puts the strip back rather than painting rows into a
-      // section that is display:none for the rest of the page session.
-      sectionEl?.classList.remove("hidden");
       draw();
     } catch (err) {
       // The strip is decoration on a game lobby: a failed poll leaves the last
@@ -285,7 +279,6 @@ export function mountRecentFinishes(doc = document) {
   const sectionEl = doc.getElementById("recent-finishes");
   const listEl = doc.getElementById("recent-finishes-list");
   if (!sectionEl || !listEl) return null;
-  const emptyEl = doc.getElementById("recent-finishes-empty");
   const lobbyEl = doc.getElementById("lobby");
 
   // One definition of "the strip is worth feeding", used by the timers and by
@@ -297,7 +290,6 @@ export function mountRecentFinishes(doc = document) {
 
   const feed = createRecentFinishesFeed({
     listEl,
-    emptyEl,
     sectionEl,
     fetchFeed: async () => {
       // Six rows, not the endpoint's default eight: the strip has to stay a

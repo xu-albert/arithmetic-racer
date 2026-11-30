@@ -452,6 +452,36 @@ test("a strip hidden by a failed first poll comes back when one succeeds", async
   assert.equal(h.painted.length, 1);
 });
 
+test("empty recent finishes keep the strip hidden until a recent finish arrives", async () => {
+  const sectionEl = fakeElement("section");
+  sectionEl.classList.add("hidden");
+  const emptyPayload = {
+    generated_at: "2026-08-17T12:00:00.000Z",
+    limit: 6,
+    finishes: [],
+  };
+  let nextPayload = emptyPayload;
+
+  const h = harness({
+    sectionEl,
+    fetchFeed: async () => nextPayload,
+  });
+
+  await h.feed.init();
+  assert.equal(sectionEl.classList.contains("hidden"), true);
+  assert.deepEqual(h.painted[0], []);
+
+  nextPayload = PAYLOAD;
+  await h.feed.refresh();
+  assert.equal(sectionEl.classList.contains("hidden"), false);
+  assert.equal(h.painted.at(-1).length, 2);
+
+  nextPayload = emptyPayload;
+  await h.feed.refresh();
+  assert.equal(sectionEl.classList.contains("hidden"), true);
+  assert.deepEqual(h.painted.at(-1), []);
+});
+
 test("stop clears both timers", async () => {
   let calls = 0;
   const h = harness({ fetchFeed: async () => { calls++; return PAYLOAD; } });
@@ -471,9 +501,9 @@ test("stop clears both timers", async () => {
 /** A lobby page with the strip's elements on it, plus a stubbed endpoint. */
 function mountHarness() {
   const doc = fakeDocument();
-  doc.addElement("recent-finishes", "section");
+  const sectionEl = doc.addElement("recent-finishes", "section");
+  sectionEl.classList.add("hidden");
   doc.addElement("recent-finishes-list", "ul");
-  doc.addElement("recent-finishes-empty", "p");
   const lobbyEl = doc.addElement("lobby", "div");
 
   const realFetch = globalThis.fetch;
@@ -534,8 +564,8 @@ test("returning to the lobby refreshes and paints the rows", async () => {
     assert.equal(h.state.calls, afterMount + 1);
     assert.equal(h.doc.getElementById("recent-finishes-list").children.length, 2);
     assert.equal(
-      h.doc.getElementById("recent-finishes-empty").classList.contains("hidden"),
-      true
+      h.doc.getElementById("recent-finishes").classList.contains("hidden"),
+      false
     );
   } finally {
     feed?.stop();

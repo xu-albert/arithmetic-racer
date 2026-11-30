@@ -179,10 +179,10 @@
  * recency and never by speed. `limit` defaults to 8 and is capped at 25; an
  * unreadable value falls back to the default rather than 400-ing.
  *
- * Eligibility (room races only, plausible, finished) and why anonymous racers
- * ARE listed here even though leaderboards exclude them:
- * worker/routes/recent-finishes.js. Neither `room_id` nor `device_id` is ever
- * returned.
+ * Eligibility (room races only, plausible, finished, within the last 7 days)
+ * and why anonymous racers ARE listed here even though leaderboards exclude
+ * them: worker/routes/recent-finishes.js. Neither `room_id` nor `device_id` is
+ * ever returned.
  *
  * @typedef {Object} RecentFinishesResponse
  * @property {string} generated_at        ISO 8601; the clock relative times are computed against

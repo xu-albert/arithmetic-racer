@@ -376,7 +376,7 @@ Automated coverage: `worker/routes/recent-finishes.test.js` (eligibility, suspec
 | F3 | Switch to another browser tab, wait a minute, come back | No requests while hidden; one immediately on return |
 | F4 | Enter a room or start a race | Polling stops while the lobby is off-screen and resumes on returning to it |
 | F5 | Finish a **Solo vs Bots** race | It does **not** appear — only room races are eligible (`worker/routes/recent-finishes.js`) |
-| F6 | Empty database | The strip shows "No finishes yet…" rather than an empty card list |
+| F6 | Empty database (or no finishes within the last 7 days) | The `#recent-finishes` section stays hidden rather than showing an empty strip or stale history |
 | F7 | Block `/api/recent-finishes` in DevTools, reload | The whole section is hidden; the lobby is otherwise unaffected and nothing throws |
 | F8 | After F7, unblock the request and wait for the next poll (~20s) | The section comes back with rows — a strip hidden by a failed load is recoverable, not gone for the page session |
 | F9 | Sit on the lobby with a screen reader running | The strip is announced when a finish appears or a label ticks over, not on every 5s redraw |
@@ -408,7 +408,7 @@ curl -s "http://localhost:8787/api/leaderboard?difficulty=medium&period=day"
 | L6 | Finish a **standard 10-problem** room race while signed out, then navigate to `/` with **no** `?room=` | Nothing changes — anonymous races are never listed. (The length matters: at any other length the row is ineligible anyway, so the row would pass without testing the anonymous rule) |
 | L7 | Load `/?room=<slug>` directly | No leaderboard request is issued (Network tab); the card is not mounted on the room route |
 | L8 | Board with no qualifying races | All-time empty board leaves the status line blank (hidden); bounded windows explain nobody has posted in that window yet; no spinner left behind |
-| L9 | Create a private room, set the race length to something other than 10 (5 is the minimum), finish it while signed in, then navigate to `/` | Nothing appears on any board. PPM is not comparable across race lengths, so only the standard 10-problem race is ranked — the blurb on the card says so |
+| L9 | Create a private room, set the race length to something other than 10 (5 is the minimum), finish it while signed in, then navigate to `/` | Nothing appears on any board. PPM is not comparable across race lengths, so only the standard 10-problem race is ranked |
 
 L4 and L6 say *navigate to `/`* rather than "click Play again" on purpose. Entering a room
 sets `?room=` (`enterRoom` does a `replaceState`), and the leaderboard is deliberately not

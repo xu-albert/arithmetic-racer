@@ -103,12 +103,6 @@
   white-space: nowrap;
 }
 
-.recent-finishes-empty {
-  color: var(--navy-mute);
-  font-size: 0.9rem;
-  text-align: center;
-}
-
 @media (max-width: 480px) {
   /* Two lines instead of one: on a narrow screen the detail text would
      otherwise be ellipsed down to nothing. */

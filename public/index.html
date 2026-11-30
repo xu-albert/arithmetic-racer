@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Arithmetic Racer</title>
   <meta name="description" content="A browser math racing game. Race real players and practice bots through arithmetic problems, solo or head-to-head." />
-  <!-- Alpha: keep the game out of search results until it is ready to be
+  <!-- Beta: keep the game out of search results until it is ready to be
        found. Remove both values when launching publicly. -->
   <meta name="robots" content="noindex,nofollow" />
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🏎️</text></svg>" />
@@ -30,7 +30,7 @@
 </head>
 <body>
   <div class="beta-banner" role="note">
-    <strong>Alpha</strong> — multiplayer is live! Expect rough edges while we polish.
+    <strong>Beta</strong> — multiplayer is live! Expect rough edges while we polish.
   </div>
   <div id="app-header"></div>
   <header class="app-header">
@@ -44,7 +44,7 @@
 
       <section class="find-match">
         <h3>Find a Match</h3>
-        <p>Race up to 5 opponents in real time. Real players fill the lanes first — practice bots take whatever's left, so you never wait for a race.</p>
+        <p>Race up to 5 opponents in real time.</p>
         <div class="match-controls">
           <div class="difficulty-picker match-diff-picker" role="radiogroup" aria-label="Match difficulty">
             <label><input type="radio" name="match-diff" value="easy"> Easy</label>
@@ -56,16 +56,12 @@
         </div>
       </section>
 
-      <!-- "Who's racing" — recent finishes, polled. Sits directly under Find a
-           Match because it is the evidence for that section's claim that real
-           players fill the lanes. Hidden by the client if the feed never
-           loads. See public/src/recent-finishes.js. -->
-      <section class="recent-finishes" id="recent-finishes">
+      <!-- "Who's racing" — recent finishes within the last 7 days, polled.
+           Starts hidden and stays hidden if no recent finishes exist or the
+           feed fails to load. See public/src/recent-finishes.js. -->
+      <section class="recent-finishes hidden" id="recent-finishes">
         <h3><span class="live-dot" aria-hidden="true"></span> Who's racing</h3>
         <ul id="recent-finishes-list" aria-live="polite" aria-label="Recent race finishes"></ul>
-        <p id="recent-finishes-empty" class="recent-finishes-empty hidden">
-          No finishes yet — start a match and you'll be first.
-        </p>
       </section>
 
       <section class="solo-play">
