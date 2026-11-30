@@ -409,17 +409,19 @@ export class RaceRoom extends Server {
   /**
    * Every request the Worker lets through carries its pass's verdict ('fresh',
    * 'stale', or 'none') and verified incarnation nonce (if any). Only a fresh
-   * pass may be what creates or revives a room, and onStart — which super.fetch
+   * nonceless pass may create or revive a room, and onStart — which super.fetch
    * runs first — does exactly that for a name with no state or a tombstone past
-   * its TTL. Once a room has live state, any pass presented must match the
-   * room's active incarnation: a pass minted for an earlier wound-down or
-   * unjoined room under the same reused name is refused here before publicState
-   * or lastActivityAt are touched. A matching stale pass joins a live room
-   * however old it is; no pass at all gets in only as a possible seat holder
-   * (handleHello admits a seat's racerId without a pass, and nothing else), so
-   * never into a room with no human seat, whose lifetime it would only extend.
-   * Anything but an explicit 'fresh' or 'stale' takes the no-pass path, so a
-   * request that bypassed the Worker cannot create a room either.
+   * its TTL; a pass carrying an incarnation nonce belongs to a specific
+   * reservation and never revives a tombstone or creates an unreserved room.
+   * Once a room has live state, any pass presented must match the room's active
+   * incarnation: a pass minted for an earlier wound-down or unjoined room under
+   * the same reused name is refused here before publicState or lastActivityAt
+   * are touched. A matching stale pass joins a live room however old it is; no
+   * pass at all gets in only as a possible seat holder (handleHello admits a
+   * seat's racerId without a pass, and nothing else), so never into a room with
+   * no human seat, whose lifetime it would only extend. Anything but an
+   * explicit 'fresh' or 'stale' takes the no-pass path, so a request that
+   * bypassed the Worker cannot create a room either.
    *
    * A refusal answers before partyserver initializes, so it cannot read
    * this.name: an instance an alarm woke has no ctx.id.name, and the getter's

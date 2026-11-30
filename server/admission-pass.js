@@ -3,9 +3,10 @@
 // every request to a room. A pass is what a new seat needs; a seat already
 // held needs none. Its short expiry bounds only what a pass may create: an
 // expired pass still joins a room that is alive, but never creates or revives
-// one (RaceRoom.fetch and handleHello in ./room.js). Passes also carry the
-// room's per-incarnation nonce so a pass minted for a wound-down or unjoined
-// room cannot seat its holder in a later room that reused the same name.
+// one (RaceRoom.fetch and handleHello in ./room.js). Private-room passes also
+// carry the room's per-incarnation nonce so a pass minted for a wound-down or
+// unjoined room cannot seat its holder in a later room that reused the same
+// name.
 
 export const ADMISSION_PASS_TTL_MS = 10 * 60 * 1000;
 
@@ -85,9 +86,9 @@ export function passMatchesIncarnation(roomIncarnation, passIncarnation) {
 /**
  * Verify a pass for `roomId` and `mode`, returning `{ status, incarnation }`
  * where `status` is 'fresh' (unexpired) or 'stale' (expired) and `incarnation`
- * is the room incarnation nonce bound into the pass (or null for a legacy pass
- * carrying none). Returns null for anything else — a forgery, tampered
- * payload, another room's or mode's pass, or no pass at all.
+ * is the room incarnation nonce bound into the pass (or null for a public or
+ * legacy pass carrying none). Returns null for anything else — a forgery,
+ * tampered payload, another room's or mode's pass, or no pass at all.
  */
 export async function checkAdmissionPass(env, pass, { roomId, mode, now = Date.now() }) {
   if (typeof pass !== "string") return null;
