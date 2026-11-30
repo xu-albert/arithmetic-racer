@@ -32,17 +32,23 @@ export class LobbyRouter extends DurableObject {
     const prefix = DIFFICULTY_PREFIX[difficulty];
     if (!prefix) throw new Error(`LobbyRouter.pick: unknown difficulty ${difficulty}`);
     let currentRoomId = await this.ctx.storage.get("currentRoomId");
+    let currentIncarnation;
     if (!currentRoomId) {
       currentRoomId = `${prefix}-${generateRoomId()}`;
-      await this.ctx.storage.put("currentRoomId", currentRoomId);
+      currentIncarnation = crypto.randomUUID();
+      await this.ctx.storage.put({ currentRoomId, currentIncarnation });
+    } else {
+      // A room picked before incarnation nonces shipped has no stored nonce;
+      // returning null keeps passes minted for it compatible until release().
+      currentIncarnation = (await this.ctx.storage.get("currentIncarnation")) ?? null;
     }
-    return { roomId: currentRoomId };
+    return { roomId: currentRoomId, incarnation: currentIncarnation };
   }
 
   async release(roomId) {
     const current = await this.ctx.storage.get("currentRoomId");
     if (current === roomId) {
-      await this.ctx.storage.delete("currentRoomId");
+      await this.ctx.storage.delete(["currentRoomId", "currentIncarnation"]);
     }
   }
 }

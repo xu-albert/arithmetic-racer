@@ -28,7 +28,7 @@ import {
   ALARM_SLOP_MS,
 } from "./room.js";
 import { EXPIRED_ROOM_STATE, ROOM_EXPIRED_TYPE } from "../public/src/room-expiry.js";
-import { ADMISSION_HEADER } from "./admission-pass.js";
+import { ADMISSION_HEADER, ADMISSION_NONCE_HEADER } from "./admission-pass.js";
 
 let connSeq = 0;
 
@@ -360,20 +360,28 @@ describe("private room — what a client hitting an expired room gets", () => {
 
     // Over RPC, the same path POST /api/rooms takes.
     const stub = env.RaceRoom.get(env.RaceRoom.idFromName(name));
-    expect(await stub.reserveRoomName()).toBe(true);
+    const incarnation = await stub.reserveRoomName();
+    expect(incarnation).toEqual(expect.any(String));
 
     await withPrivateRoom(name, async (room) => {
       await room.onStart();
       expect(room.state.state).toBe("lobby");
       const visitor = makeConn();
-      await room.onConnect(visitor, { request: { headers: new Headers({ [ADMISSION_HEADER]: "fresh" }) } });
+      await room.onConnect(visitor, {
+        request: {
+          headers: new Headers({
+            [ADMISSION_HEADER]: "fresh",
+            [ADMISSION_NONCE_HEADER]: incarnation,
+          }),
+        },
+      });
       expect(visitor.messages()[0].type).toBe("state");
     });
 
     // The reservation now owns the name: a second creation drawing it is told
     // no rather than being handed this lobby. See server/room-allocation.test.js
     // for the retry that answer drives.
-    expect(await stub.reserveRoomName()).toBe(false);
+    expect(await stub.reserveRoomName()).toBeNull();
   });
 });
 
@@ -409,7 +417,14 @@ describe("POST /api/rooms claims the name it hands out", () => {
       await room.onStart();
       expect(room.state.state).toBe("lobby");
       const creator = makeConn();
-      await room.onConnect(creator, { request: { headers: new Headers({ [ADMISSION_HEADER]: "fresh" }) } });
+      await room.onConnect(creator, {
+        request: {
+          headers: new Headers({
+            [ADMISSION_HEADER]: "fresh",
+            [ADMISSION_NONCE_HEADER]: room.state.incarnation,
+          }),
+        },
+      });
       expect(creator.messages()[0].type).toBe("state");
       expect(creator.closed).toBeNull();
     });

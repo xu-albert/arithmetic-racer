@@ -31,7 +31,7 @@ import { env, runInDurableObject, SELF } from "cloudflare:test";
 import worker from "./server.js";
 import { generateRoomId, allocateRoomId, ROOM_ID_ATTEMPTS } from "./room-id.js";
 import { PRIVATE_ROOM_IDLE_MS, UNJOINED_ROOM_IDLE_MS } from "./room.js";
-import { issueAdmissionPass, ADMISSION_HEADER } from "./admission-pass.js";
+import { issueAdmissionPass, ADMISSION_HEADER, ADMISSION_NONCE_HEADER } from "./admission-pass.js";
 import { EXPIRED_ROOM_STATE } from "../public/src/room-expiry.js";
 
 let connSeq = 0;
@@ -77,7 +77,9 @@ async function occupy(name, handle = "Alice") {
   return withPrivateRoom(name, async (room, { conns }) => {
     const conn = makeConn({ userId: null });
     conns.push(conn);
-    await room.onConnect(conn, { request: { headers: new Headers({ [ADMISSION_HEADER]: "fresh" }) } });
+    const headers = new Headers({ [ADMISSION_HEADER]: "fresh" });
+    if (room.state.incarnation) headers.set(ADMISSION_NONCE_HEADER, room.state.incarnation);
+    await room.onConnect(conn, { request: { headers } });
     await room.onMessage(conn, JSON.stringify({
       type: "hello", playerId: crypto.randomUUID(), handle, deviceId: `dev-${handle}`,
     }));
@@ -99,17 +101,21 @@ function drawsOf(...names) {
 }
 
 describe("allocateRoomId reserves a free name", () => {
-  it("returns the drawn name and draws only once when nothing is in the way", async () => {
+  it("returns the drawn name and incarnation and draws only once when nothing is in the way", async () => {
     const free = "alloc-free-" + crypto.randomUUID();
     const { generate, seen } = drawsOf(free);
 
-    expect(await allocateRoomId(env, { generate })).toBe(free);
+    expect(await allocateRoomId(env, { generate })).toEqual({
+      roomId: free,
+      incarnation: expect.any(String),
+    });
     expect(seen).toEqual([free]);
   });
 
-  it("arms the short unjoined alarm, so an abandoned reservation releases its name", async () => {
+  it("arms the short unjoined alarm, so an abandoned reservation releases its name with a new incarnation", async () => {
     const name = "alloc-abandoned-" + crypto.randomUUID();
-    expect(await allocateRoomId(env, { generate: () => name })).toBe(name);
+    const first = await allocateRoomId(env, { generate: () => name });
+    expect(first).toEqual({ roomId: name, incarnation: expect.any(String) });
 
     // The reservation writes live state; without an alarm nothing would ever
     // wake this never-joined room and the name would be spent for good. The
@@ -126,8 +132,10 @@ describe("allocateRoomId reserves a free name", () => {
       expect(room.state.state).toBe(EXPIRED_ROOM_STATE);
     });
 
-    // And a later creation drawing it gets it back.
-    expect(await allocateRoomId(env, { generate: () => name })).toBe(name);
+    // And a later creation drawing it gets it back with a fresh incarnation nonce.
+    const second = await allocateRoomId(env, { generate: () => name });
+    expect(second).toEqual({ roomId: name, incarnation: expect.any(String) });
+    expect(second.incarnation).not.toBe(first.incarnation);
   });
 
   it("lets an abandoned reservation's alarm expire it on a wake whose id carries no name", async () => {
@@ -136,7 +144,7 @@ describe("allocateRoomId reserves a free name", () => {
     // .name. Unless the reservation left the name behind, that alarm throws
     // reading this.name in expireRoom() on every retry and the name is spent.
     const name = "alloc-nameless-wake-" + crypto.randomUUID();
-    expect(await allocateRoomId(env, { generate: () => name })).toBe(name);
+    expect((await allocateRoomId(env, { generate: () => name }))?.roomId).toBe(name);
 
     await runInDurableObject(env.RaceRoom.get(env.RaceRoom.idFromName(name)), async (room) => {
       const stored = await room.ctx.storage.get("state");
@@ -160,7 +168,7 @@ describe("allocateRoomId reserves a free name", () => {
       expect(cold.state.state).toBe(EXPIRED_ROOM_STATE);
     });
 
-    expect(await allocateRoomId(env, { generate: () => name })).toBe(name);
+    expect((await allocateRoomId(env, { generate: () => name }))?.roomId).toBe(name);
   });
 
   it("does not let a bare GET on a room name spend that name for good", async () => {
@@ -173,7 +181,7 @@ describe("allocateRoomId reserves a free name", () => {
     const admission = encodeURIComponent(await issueAdmissionPass(env, name, "private"));
     const res = await SELF.fetch(`https://racer.test/parties/race-room/${name}?admission=${admission}`);
     expect(res.status).toBe(404);
-    expect(await reserve(name)).toBe(false);
+    expect(await reserve(name)).toBeNull();
 
     await withPrivateRoom(name, async (room) => {
       expect(room.state.state).toBe("lobby");
@@ -190,12 +198,12 @@ describe("allocateRoomId reserves a free name", () => {
       expect(room.state.state).toBe(EXPIRED_ROOM_STATE);
     });
 
-    expect(await allocateRoomId(env, { generate: () => name })).toBe(name);
+    expect((await allocateRoomId(env, { generate: () => name }))?.roomId).toBe(name);
   });
 
   it("gives a reservation the full idle lifetime once somebody has joined", async () => {
     const name = "alloc-joined-" + crypto.randomUUID();
-    expect(await allocateRoomId(env, { generate: () => name })).toBe(name);
+    expect((await allocateRoomId(env, { generate: () => name }))?.roomId).toBe(name);
     await occupy(name, "Creator");
 
     // Past the unjoined fuse and nowhere near the real one. The short clock
@@ -221,7 +229,7 @@ describe("allocateRoomId refuses a name in use", () => {
     await occupy(taken);
 
     const { generate, seen } = drawsOf(taken, free);
-    expect(await allocateRoomId(env, { generate })).toBe(free);
+    expect((await allocateRoomId(env, { generate }))?.roomId).toBe(free);
     expect(seen).toEqual([taken, free]);
 
     // The occupied room was not disturbed by the attempt on it.
@@ -236,11 +244,11 @@ describe("allocateRoomId refuses a name in use", () => {
     // The window this closes: created, link not yet opened. The room has no
     // players, so anything keyed on occupancy would call it free.
     const name = "alloc-reserved-" + crypto.randomUUID();
-    expect(await reserve(name)).toBe(true);
+    expect(await reserve(name)).toEqual(expect.any(String));
 
     const free = "alloc-reserved-next-" + crypto.randomUUID();
     const { generate } = drawsOf(name, free);
-    expect(await allocateRoomId(env, { generate })).toBe(free);
+    expect((await allocateRoomId(env, { generate }))?.roomId).toBe(free);
   });
 
   it("gives up after the attempt budget rather than returning a live name", async () => {
@@ -305,7 +313,14 @@ describe("POST /api/rooms never hands back a live room", () => {
     await withPrivateRoom(roomId, async (room, { conns }) => {
       const creator = makeConn({ userId: null });
       conns.push(creator);
-      await room.onConnect(creator, { request: { headers: new Headers({ [ADMISSION_HEADER]: "fresh" }) } });
+      await room.onConnect(creator, {
+        request: {
+          headers: new Headers({
+            [ADMISSION_HEADER]: "fresh",
+            [ADMISSION_NONCE_HEADER]: room.state.incarnation,
+          }),
+        },
+      });
       expect(creator.closed).toBeNull();
       await room.onMessage(creator, JSON.stringify({
         type: "hello", playerId: crypto.randomUUID(), handle: "Creator", deviceId: "dev-creator",

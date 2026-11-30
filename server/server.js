@@ -20,7 +20,7 @@ import { handleContact } from "../worker/routes/contact.js";
 import { handleRecentFinishes } from "../worker/routes/recent-finishes.js";
 import { handleLeaderboard } from "../worker/routes/leaderboard.js";
 import { handleCreateRoom } from "../worker/routes/rooms.js";
-import { checkAdmissionPass, ADMISSION_HEADER } from "./admission-pass.js";
+import { checkAdmissionPass, ADMISSION_HEADER, ADMISSION_NONCE_HEADER } from "./admission-pass.js";
 import { refuseAdmission, USERNAME_HEADER } from "./room.js";
 import { INVITE_INVALID_REASON } from "../public/src/room-expiry.js";
 import { allowRequest, clientIpBucket } from "../worker/rate-limit.js";
@@ -35,16 +35,19 @@ const PARTIES_RATE_LIMIT_WINDOW_S = 60;
 const ADMISSION_MODES = { RaceRoom: "private", PublicRaceRoom: "public" };
 
 // Checked against the name and class partyserver is about to route to. The
-// verdict — 'fresh', 'stale', or 'none' for a missing or forged pass — goes on
-// to the room, which alone knows what it admits: whether it is alive, and
-// whether a hello's racerId already holds a seat (RaceRoom.fetch and
-// handleHello). Set on every request, so no client value survives.
+// verdict — 'fresh', 'stale', or 'none' for a missing or forged pass — and the
+// verified incarnation nonce (if any) go on to the room, which alone knows what
+// it admits: whether it is alive, what incarnation it is, and whether a hello's
+// racerId already holds a seat (RaceRoom.fetch and handleHello). Both headers
+// are overwritten/deleted on every request, so no client value survives.
 async function admit(request, lobby, env) {
   const mode = ADMISSION_MODES[lobby.className];
   if (!mode) return refuseAdmission(request, lobby.name, INVITE_INVALID_REASON);
   const pass = new URL(request.url).searchParams.get("admission");
-  const verdict = await checkAdmissionPass(env, pass, { roomId: lobby.name, mode });
-  request.headers.set(ADMISSION_HEADER, verdict ?? "none");
+  const checked = await checkAdmissionPass(env, pass, { roomId: lobby.name, mode });
+  request.headers.set(ADMISSION_HEADER, checked?.status ?? "none");
+  if (checked?.incarnation) request.headers.set(ADMISSION_NONCE_HEADER, checked.incarnation);
+  else request.headers.delete(ADMISSION_NONCE_HEADER);
   return request;
 }
 

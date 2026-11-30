@@ -43,16 +43,18 @@ export async function handleMatchmakeJoin(request, env) {
   }
 
   let roomId;
+  let incarnation;
   try {
     const stub = env.LobbyRouter.get(env.LobbyRouter.idFromName(difficulty));
     const result = await stub.pick(difficulty);
     roomId = result.roomId;
+    incarnation = result.incarnation ?? null;
   } catch (e) {
     return Response.json({ error: "router_unavailable" }, { status: 503, headers: { "retry-after": "1" } });
   }
 
   try {
-    const admissionPass = await issueAdmissionPass(env, roomId, "public");
+    const admissionPass = await issueAdmissionPass(env, roomId, "public", { incarnation });
     return Response.json({ roomId, mode: "public", difficulty, admissionPass });
   } catch {
     return Response.json({ error: "admission_unavailable" }, { status: 503 });
