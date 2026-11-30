@@ -52,7 +52,7 @@ async function withRoom(name, fn) {
 }
 
 async function join(room, conns, { secret, handle, deviceId, userId = null }) {
-  const conn = makeConn({ userId });
+  const conn = makeConn({ userId, admissionIncarnation: room.state.incarnation ?? null });
   conns.push(conn);
   await room.handleHello(conn, { type: "hello", playerId: secret, handle, deviceId });
   return conn;

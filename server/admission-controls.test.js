@@ -2,7 +2,7 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 import { env, SELF, runInDurableObject } from "cloudflare:test";
 import worker from "./server.js";
 import { issueAdmissionPass, ADMISSION_NONCE_HEADER } from "./admission-pass.js";
-import { EXPIRED_ROOM_TTL_MS, IDLE_CLEANUP_MS, UNJOINED_ROOM_IDLE_MS } from "./room.js";
+import { EXPIRED_ROOM_TTL_MS, IDLE_CLEANUP_MS, UNJOINED_ROOM_IDLE_MS, ROOM_MAX_AGE_MS } from "./room.js";
 import {
   EXPIRED_ROOM_STATE, ROOM_EXPIRED_TYPE, INVITE_EXPIRED_REASON, INVITE_INVALID_REASON,
 } from "../public/src/room-expiry.js";
@@ -249,15 +249,14 @@ describe("a pass's expiry bounds only creating or reviving a room", () => {
 
   it("lets a Quick Match seat reconnect on an 11-minute-old pass", async () => {
     const name = `m-adm-${crypto.randomUUID()}`;
-    const incarnation = crypto.randomUUID();
     const racerId = crypto.randomUUID();
-    const first = await open("public-race-room", name, await issueAdmissionPass(env, name, "public", { incarnation }));
+    const first = await open("public-race-room", name, await issueAdmissionPass(env, name, "public"));
     first.hello("Racer", racerId);
     const { playerId } = await first.wait((m) => m.type === "hello-ack");
     first.close();
     await tick(50);
 
-    const back = await open("public-race-room", name, await passAged(name, "public", 11 * MINUTE, incarnation));
+    const back = await open("public-race-room", name, await passAged(name, "public", 11 * MINUTE));
     back.hello("Racer", racerId);
     expect((await back.wait((m) => m.type === "hello-ack")).playerId).toBe(playerId);
     back.close();
@@ -484,75 +483,97 @@ describe("a pass is bound to one room incarnation", () => {
     );
   });
 
-  it("binds Quick Match rooms to their router-minted incarnation across reuse", async () => {
-    const name = `m-adm-inc-${crypto.randomUUID()}`;
-    const inc1 = crypto.randomUUID();
-    const pass1Fresh = await issueAdmissionPass(env, name, "public", { incarnation: inc1 });
-    const pass1Stale = await passAged(name, "public", 11 * MINUTE, inc1);
+  it("closes lingering sockets across 24h expiry and re-reservation and re-checks incarnation at hello", async () => {
+    const name = `adm-inc-linger-${crypto.randomUUID()}`;
+    const inc1 = await privateRoom(name).reserveRoomName();
+    const pass1 = await issueAdmissionPass(env, name, "private", { incarnation: inc1 });
 
-    // Incarnation 1: two players join with matching router-minted incarnation.
-    const p1 = await open("public-race-room", name, pass1Fresh);
-    const p1Secret = crypto.randomUUID();
-    p1.hello("Alpha", p1Secret);
-    await p1.wait((m) => m.type === "hello-ack");
-
-    const p2 = await open("public-race-room", name, pass1Fresh);
-    p2.hello("Beta");
-    await p2.wait((m) => m.type === "hello-ack");
-
-    // Reconnect with no pass still works for a seated Quick Match racer.
-    p1.close();
-    await tick(30);
-    const p1Back = await open("public-race-room", name);
-    p1Back.hello("Alpha", p1Secret);
-    await p1Back.wait((m) => m.type === "hello-ack");
-    p1Back.close();
-    p2.close();
-    await tick(30);
-
-    // Idle cleanup reclaims the public room's storage.
-    await runInDurableObject(publicRoom(name), async (room) => {
-      room.state.players = [];
-      room.state.idleCleanupAt = Date.now() - 1;
+    // Unseated socket opens in incarnation 1 and keeps lastActivityAt fresh
+    // past the 24h ROOM_MAX_AGE_MS ceiling.
+    const lingerer = await open("race-room", name, pass1);
+    await lingerer.wait((m) => m.type === "state");
+    await runInDurableObject(privateRoom(name), async (room) => {
+      room.state.createdAt = Date.now() - ROOM_MAX_AGE_MS - 1000;
+      room.state.lastActivityAt = Date.now();
       await room.onAlarm();
-      expect(await room.ctx.storage.get("state")).toBeUndefined();
+      expect(room.state.state).toBe(EXPIRED_ROOM_STATE);
+    });
+    await expectRefused(lingerer, name, "idle", { atHello: true });
+
+    // Even if storage was cleared while a socket lingered, reserveRoomName()
+    // closes it and handleHello() independently rejects a mismatched
+    // admissionIncarnation.
+    const inc2 = await privateRoom(name).reserveRoomName();
+    expect(inc2).not.toBe(inc1);
+    const pass2 = await issueAdmissionPass(env, name, "private", { incarnation: inc2 });
+    const lingerer2 = await open("race-room", name, pass2);
+    await lingerer2.wait((m) => m.type === "state");
+    await runInDurableObject(privateRoom(name), async (room) => {
+      await room.ctx.storage.delete("state");
     });
 
-    // Incarnation 2 reuses the same name with a new router-minted incarnation.
-    const inc2 = crypto.randomUUID();
-    const pass2 = await issueAdmissionPass(env, name, "public", { incarnation: inc2 });
-    const p3 = await open("public-race-room", name, pass2);
-    p3.hello("Gamma");
-    await p3.wait((m) => m.type === "hello-ack");
+    const inc3 = await privateRoom(name).reserveRoomName();
+    expect(inc3).not.toBe(inc2);
+    for (let i = 0; i < 100 && !lingerer2.closed; i++) await tick(5);
+    expect(lingerer2.closed).toBe(true);
 
-    // Incarnation 1's passes (fresh and stale) cannot enter incarnation 2.
-    await expectRefused(await open("public-race-room", name, pass1Fresh), name, INVITE_EXPIRED_REASON);
-    await expectRefused(await open("public-race-room", name, pass1Stale), name, INVITE_EXPIRED_REASON);
+    // Direct defense-in-depth check: a socket carrying inc2's admission state
+    // cannot seat itself in inc3 through handleHello().
+    await runInDurableObject(privateRoom(name), async (room) => {
+      const sent = [];
+      let closed = null;
+      const staleConn = {
+        id: `sock-stale-${crypto.randomUUID()}`,
+        state: { hasAdmissionPass: true, admissionIncarnation: inc2, userId: null, username: null },
+        send(s) { sent.push(JSON.parse(s)); },
+        setState(s) { this.state = s; },
+        close(code, reason) { closed = { code, reason }; },
+      };
+      await room.handleHello(staleConn, {
+        type: "hello", playerId: crypto.randomUUID(), handle: "StaleSocket", deviceId: crypto.randomUUID(),
+      });
+      expect(sent).toEqual([{ type: ROOM_EXPIRED_TYPE, reason: INVITE_EXPIRED_REASON, roomId: name }]);
+      expect(closed).toEqual({ code: 1000, reason: "admission refused" });
+      expect(room.state.players).toEqual([]);
+    });
 
-    // Incarnation 2's pass still admits matched players.
-    const p4 = await open("public-race-room", name, pass2);
-    p4.hello("Delta");
-    await p4.wait((m) => m.type === "hello-ack");
-    p3.close();
-    p4.close();
+    // Stranger with inc3's pass joins normally.
+    const pass3 = await issueAdmissionPass(env, name, "private", { incarnation: inc3 });
+    const stranger = await open("race-room", name, pass3);
+    stranger.hello("Stranger");
+    await stranger.wait((m) => m.type === "hello-ack");
+    stranger.close();
   });
 
-  it("rebinds a public room whose storage is only an empty stub holding pending results", async () => {
-    const name = `m-adm-inc-stub-${crypto.randomUUID()}`;
-    await runInDurableObject(publicRoom(name), async (room) => {
-      if (!room.state) await room.onStart();
-      room.state.players = [];
-      room.state.incarnation = null;
-      room.state.pendingResults = [{ playerId: "p-1", payload: {}, raceAt: Date.now(), nextAttemptAt: Date.now() + 60_000 }];
-      await room.persist();
+  it("keeps Quick Match passes nonceless so room reuse never wedges a difficulty lane", async () => {
+    const res = await SELF.fetch("https://admission.test/api/matchmake/join", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ difficulty: "hard", device_id: `dev-qm-${crypto.randomUUID()}` }),
     });
+    expect(res.status).toBe(200);
+    const { roomId, admissionPass } = await res.json();
 
-    const inc2 = crypto.randomUUID();
-    const pass2 = await issueAdmissionPass(env, name, "public", { incarnation: inc2 });
-    const player = await open("public-race-room", name, pass2);
-    player.hello("Racer");
+    // Opening and closing without hello leaves no incarnation binding that
+    // could reject a subsequent matchmade player.
+    const ghost = await open("public-race-room", roomId, admissionPass);
+    await ghost.wait((m) => m.type === "state");
+    ghost.close();
+    await tick(30);
+
+    const res2 = await SELF.fetch("https://admission.test/api/matchmake/join", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ difficulty: "hard", device_id: `dev-qm-${crypto.randomUUID()}` }),
+    });
+    expect(res2.status).toBe(200);
+    const { roomId: roomId2, admissionPass: pass2 } = await res2.json();
+    expect(roomId2).toBe(roomId);
+
+    const player = await open("public-race-room", roomId2, pass2);
+    player.hello("QuickRacer");
     await player.wait((m) => m.type === "hello-ack");
-    expect((await storedState(publicRoom(name))).incarnation).toBe(inc2);
+    expect((await storedState(publicRoom(roomId2))).incarnation).toBeNull();
     player.close();
   });
 
@@ -601,35 +622,6 @@ describe("a pass is bound to one room incarnation", () => {
 
       await expectRefused(await open("race-room", roomId2, pass1), roomId2, INVITE_EXPIRED_REASON);
       stranger.close();
-    });
-
-    it("POST /api/matchmake/join stays backwards-safe when LobbyRouter holds a pre-deploy room without an incarnation", async () => {
-      const legacyRoomId = `h-legacy-${crypto.randomUUID()}`;
-      const router = env.LobbyRouter.get(env.LobbyRouter.idFromName("hard"));
-      await runInDurableObject(router, async (_inst, state) => {
-        await state.storage.delete(["currentRoomId", "currentIncarnation"]);
-        await state.storage.put("currentRoomId", legacyRoomId);
-      });
-      await runInDurableObject(publicRoom(legacyRoomId), async (room) => {
-        const legacyState = { ...room.freshState(legacyRoomId) };
-        delete legacyState.incarnation;
-        room.state = legacyState;
-        await room.persist();
-      });
-
-      const res = await SELF.fetch("https://admission.test/api/matchmake/join", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ difficulty: "hard", device_id: `dev-legacy-${crypto.randomUUID()}` }),
-      });
-      expect(res.status).toBe(200);
-      const { roomId, admissionPass } = await res.json();
-      expect(roomId).toBe(legacyRoomId);
-
-      const player = await open("public-race-room", roomId, admissionPass);
-      player.hello("LegacyQM");
-      await player.wait((m) => m.type === "hello-ack");
-      player.close();
     });
   });
 });

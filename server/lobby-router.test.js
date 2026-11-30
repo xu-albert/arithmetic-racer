@@ -33,23 +33,19 @@ describe("LobbyRouter", () => {
   // vitest-pool-workers produces a noisy unhandled-rejection log even when
   // the test passes, so the case is intentionally not covered here.
 
-  it("pick() returns the same roomId and incarnation on subsequent calls", async () => {
+  it("pick() returns the same roomId on subsequent calls", async () => {
     const r = stub(routerName);
-    const a = await r.pick("easy");
-    const b = await r.pick("easy");
-    expect(a.roomId).toBe(b.roomId);
-    expect(typeof a.incarnation).toBe("string");
-    expect(a.incarnation.length).toBeGreaterThan(0);
-    expect(b.incarnation).toBe(a.incarnation);
+    const { roomId: a } = await r.pick("easy");
+    const { roomId: b } = await r.pick("easy");
+    expect(a).toBe(b);
   });
 
-  it("release(roomId) clears the current room and incarnation; next pick mints new ones", async () => {
+  it("release(roomId) clears the current room; next pick mints a new one", async () => {
     const r = stub(routerName);
-    const a = await r.pick("easy");
-    await r.release(a.roomId);
-    const b = await r.pick("easy");
-    expect(b.roomId).not.toBe(a.roomId);
-    expect(b.incarnation).not.toBe(a.incarnation);
+    const { roomId: a } = await r.pick("easy");
+    await r.release(a);
+    const { roomId: b } = await r.pick("easy");
+    expect(b).not.toBe(a);
   });
 
   it("release(wrongId) is a no-op", async () => {

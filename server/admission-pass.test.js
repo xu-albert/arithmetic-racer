@@ -10,6 +10,21 @@ import {
 const base64Url = (bytes) => btoa(String.fromCharCode(...bytes))
   .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 
+async function signRawPass(claims) {
+  const encode = (s) => new TextEncoder().encode(s);
+  const root = await crypto.subtle.importKey("raw", encode(env.BETTER_AUTH_SECRET), "HKDF", false, ["deriveKey"]);
+  const key = await crypto.subtle.deriveKey(
+    { name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0), info: encode("arithmetic-racer/room-admission-pass/v1") },
+    root,
+    { name: "HMAC", hash: "SHA-256", length: 256 },
+    false,
+    ["sign"],
+  );
+  const payload = base64Url(encode(JSON.stringify(claims)));
+  const signature = await crypto.subtle.sign("HMAC", key, encode(payload));
+  return `v1.${payload}.${base64Url(new Uint8Array(signature))}`;
+}
+
 describe("admission passes", () => {
   it("binds a pass to room, mode, and incarnation, and tells fresh from stale", async () => {
     const now = 1_700_000_000_000;
@@ -37,8 +52,7 @@ describe("admission passes", () => {
     for (const bad of ["", "has space", "line\nbreak", 123]) {
       await expect(issueAdmissionPass(env, "room-a", "private", { incarnation: bad })).rejects.toThrow();
     }
-    // Even if a payload carried a malformed incarnation under a real signature,
-    // checkAdmissionPass rejects it before trusting the header value.
+    // Swapping the incarnation claim invalidates the HMAC signature.
     const pass = await issueAdmissionPass(env, "room-a", "private", { incarnation: "inc-1" });
     const [version, payloadB64, signature] = pass.split(".");
     const tamperedPayload = base64Url(new TextEncoder().encode(JSON.stringify({
@@ -48,6 +62,18 @@ describe("admission passes", () => {
       roomId: "room-a", mode: "private",
     })).toBeNull();
     expect(payloadB64).not.toBe(tamperedPayload);
+
+    // Even under a genuine derived-key signature, malformed incarnation values
+    // are rejected by checkAdmissionPass's format guard.
+    const exp = Date.now() + ADMISSION_PASS_TTL_MS;
+    const validSigned = await signRawPass({ roomId: "room-a", mode: "private", exp, incarnation: "inc-valid" });
+    expect(await checkAdmissionPass(env, validSigned, { roomId: "room-a", mode: "private" }))
+      .toEqual({ status: "fresh", incarnation: "inc-valid" });
+
+    for (const bad of ["", "has space", "line\nbreak", 123, null]) {
+      const signedBad = await signRawPass({ roomId: "room-a", mode: "private", exp, incarnation: bad });
+      expect(await checkAdmissionPass(env, signedBad, { roomId: "room-a", mode: "private" })).toBeNull();
+    }
   });
 
   it("matches incarnation nonces strictly while allowing legacy null-to-null", () => {

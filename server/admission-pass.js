@@ -73,10 +73,10 @@ export async function issueAdmissionPass(env, roomId, mode, opts = {}) {
 
 /**
  * True when a pass's incarnation nonce matches a live room's active
- * incarnation. A post-deploy room always carries a nonce, so a pass from an
+ * incarnation. A reserved private room carries a nonce, so a pass from an
  * earlier incarnation — or a pre-deploy pass with no nonce — fails here. A
- * pre-deploy live room has no nonce (null/undefined) and admits pre-deploy
- * passes (also null) until it winds down.
+ * public room or pre-deploy live room has no nonce (null/undefined) and
+ * matches nonceless passes (also null).
  */
 export function passMatchesIncarnation(roomIncarnation, passIncarnation) {
   return (roomIncarnation ?? null) === (passIncarnation ?? null);

@@ -214,10 +214,10 @@ export function freshState(id) {
     // within RESULT_OUTBOX_TTL_MS. Server-only — publicState() strips it.
     pendingResults: [],
     // Per-incarnation admission nonce: minted by reserveRoomName() for private
-    // rooms and bound from LobbyRouter's pick on first connect for public
-    // rooms. Signed into admission passes so a pass for a wound-down or
+    // rooms and signed into admission passes so a pass for a wound-down or
     // unjoined room cannot seat its holder in a stranger's newly created room
-    // that reused the same name. Server-only — publicState() strips it.
+    // that reused the same name. Null for public and pre-deploy rooms.
+    // Server-only — publicState() strips it.
     incarnation: null,
   };
 }
@@ -436,12 +436,10 @@ export class RaceRoom extends Server {
       if (verdict !== 'fresh') {
         return refuse(INVITE_EXPIRED_REASON);
       }
-      // A pass carrying an incarnation nonce belongs to a specific reservation
-      // or router pick: it can never revive a tombstone (whose incarnation is
-      // gone), nor create a private room whose reservation already vanished.
-      // Public rooms are not pre-reserved, so their first fresh pass arrives
-      // at empty storage and binds its incarnation in onConnect.
-      if (passNonce != null && (stored?.state === EXPIRED_ROOM_STATE || this.expiresWhenIdle())) {
+      // A pass carrying an incarnation nonce belongs to a specific reservation:
+      // it can never revive a tombstone (whose incarnation is gone), nor create
+      // a room whose reservation does not exist in storage.
+      if (passNonce != null) {
         return refuse(INVITE_EXPIRED_REASON);
       }
       return super.fetch(request);
@@ -449,16 +447,7 @@ export class RaceRoom extends Server {
 
     const hasValidPass = (verdict === 'fresh' || verdict === 'stale')
       && passMatchesIncarnation(stored.incarnation, passNonce);
-    // An unreserved public room whose storage is an empty, unbound stub (e.g.
-    // held open only for pendingResults after idle cleanup) can be claimed by
-    // a fresh router-minted pass just like empty storage.
-    const canBindPublic = !this.expiresWhenIdle()
-      && verdict === 'fresh'
-      && passNonce != null
-      && stored.incarnation == null
-      && stored.state === 'lobby'
-      && stored.players.length === 0;
-    if (hasValidPass || canBindPublic) {
+    if (hasValidPass) {
       return super.fetch(request);
     }
 
@@ -548,20 +537,12 @@ export class RaceRoom extends Server {
     // seat needs one.
     const admission = ctx?.request?.headers?.get(ADMISSION_HEADER);
     const passNonce = ctx?.request?.headers?.get(ADMISSION_NONCE_HEADER) ?? null;
-    // Public rooms are not pre-reserved before the first player connects, so
-    // the first fresh router-minted pass binds an empty lobby's incarnation.
-    if (!this.expiresWhenIdle()
-      && this.state.incarnation == null
-      && this.state.state === 'lobby'
-      && this.state.players.length === 0
-      && admission === 'fresh'
-      && passNonce != null) {
-      this.state.incarnation = passNonce;
-      await this.persist();
-    }
     const hasAdmissionPass = (admission === 'fresh' || admission === 'stale')
       && passMatchesIncarnation(this.state.incarnation, passNonce);
-    connection.setState({ ...(connection.state ?? {}), userId, username, hasAdmissionPass });
+    const admissionIncarnation = hasAdmissionPass ? (this.state.incarnation ?? null) : null;
+    connection.setState({
+      ...(connection.state ?? {}), userId, username, hasAdmissionPass, admissionIncarnation,
+    });
 
     // Don't add player yet — wait for `hello`.
     connection.send(JSON.stringify({ type: 'state', state: this.publicState(), youAre: null }));
@@ -761,15 +742,22 @@ export class RaceRoom extends Server {
         return;
       }
       await this.ctx.storage.delete('state');
+      for (const c of this.getConnections()) closeQuietly(c, 'room expired');
       // Don't broadcast; nobody's listening.
       return;
     }
 
     // Hard ceiling: 24h — held off, like idle cleanup, while rows are owed.
-    if (now - this.state.createdAt > ROOM_MAX_AGE_MS && this.state.players.length === 0
+    if (this.state.state !== EXPIRED_ROOM_STATE
+      && now - this.state.createdAt > ROOM_MAX_AGE_MS && this.state.players.length === 0
       && owedResults(this.state, now).length === 0) {
+      if (this.expiresWhenIdle()) {
+        await this.expireRoom(now);
+        return;
+      }
       await this.ctx.storage.delete('state');
       this.state = this.freshState(this.name);
+      for (const c of this.getConnections()) closeQuietly(c, 'room expired');
       return;
     }
 
@@ -850,6 +838,11 @@ export class RaceRoom extends Server {
     // open page survives a deploy or a dropped socket — but a new seat does.
     if (!connection.state?.hasAdmissionPass) {
       connection.send(expiredMessage(this.name, INVITE_INVALID_REASON));
+      closeQuietly(connection, 'admission refused');
+      return;
+    }
+    if (!passMatchesIncarnation(this.state.incarnation, connection.state?.admissionIncarnation)) {
+      connection.send(expiredMessage(this.name, INVITE_EXPIRED_REASON));
       closeQuietly(connection, 'admission refused');
       return;
     }
@@ -1854,6 +1847,7 @@ export class RaceRoom extends Server {
     // will not run onStart() again to pick up the new state or incarnation.
     this.state = fresh;
     this.persistedActivityAt = fresh.lastActivityAt;
+    for (const c of this.getConnections()) closeQuietly(c, 'room expired');
     await this.scheduleNextAlarm();
     return incarnation;
   }
