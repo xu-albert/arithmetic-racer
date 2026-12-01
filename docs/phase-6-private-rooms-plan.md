@@ -8,16 +8,16 @@ Private rooms run on Cloudflare Workers + Durable Objects via PartyServer (see [
 
 - **Worker entry (`server/server.js`):**
   - `POST /api/rooms` (`worker/routes/rooms.js`) reserves a three-word room slug via `allocateRoomId()` (`server/room-id.js`) and returns the room id and signed admission pass.
-  - `/parties/*` WebSocket upgrades are rate-limited per IP, checked for admission passes (`server/admission-pass.js`), stamped with cookie-authenticated user headers, and routed to the room Durable Object via `routePartykitRequest` (`partyserver`).
-  - All other requests fall through to `env.ASSETS` (`public/` has no build step).
+  - `/parties/*` requests (including WebSocket upgrades) are rate-limited per IP, checked for admission passes (`server/admission-pass.js`), stamped with cookie-authenticated user headers for race rooms, and routed to the room Durable Object via `routePartykitRequest` (`partyserver`).
+  - Requests that do not match an API, admin, or party route fall through to `env.ASSETS` (`public/` has no build step).
 - **Durable Object (`server/room.js`, `RaceRoom`):**
   - One hibernating Durable Object per private room, persisting state in `ctx.storage`.
-  - Coalesces all timers (countdown, race deadline, reconnect grace, empty-room cleanup, idle winddown, captcha deadline) onto the single DO `alarm()` slot via `scheduleNextAlarm()`.
+  - Coalesces all room timers (countdown, race deadline, reconnect grace, empty-room cleanup, idle winddown, captcha deadline, result outbox retries) onto the single DO `alarm()` slot via `scheduleNextAlarm()`.
   - `PublicRaceRoom` (`server/public-room.js`) extends `RaceRoom` for public Quick Match.
 - **Shared pure ES modules:** `public/src/game.js`, `public/src/handles.js`, `public/src/room-config-rules.js`, `public/src/room-expiry.js`, and `public/src/catch-up-rules.js` have no browser dependencies and are imported directly by both the client and the Worker/DO.
 - **Frontend room stack (`public/`):**
   - `public/main.js` handles `?room=<slug>` routing and wires room creation.
-  - `public/src/identity.js` manages the browser's `localStorage` `racerId` and cached handle.
+  - `public/src/identity.js` manages the browser's `localStorage` identities (`racerId`, `deviceId`, and guest handles).
   - `public/src/room-client.js` wraps `partysocket` for connection, `hello` handshake, and reconnect.
   - `public/src/lobby.js` drives the pre- and post-race lobby UI (player list, host config, invite modal).
   - `public/src/remote-runner.js` adapts room WebSocket events and `state` snapshots to the same runner interface as `public/src/runner.js`, so `public/src/ui.js` (`attachRaceUI`) renders solo and multiplayer races identically.
@@ -28,10 +28,10 @@ Do not rely on historical Phase 6 assumptions; read the current docs and code:
 
 - **[`AGENTS.md`](../AGENTS.md)** — canonical reference for room invariants and post-launch behavior:
   - *Room identity*: `player.racerId` (private reconnect credential) vs. ephemeral `player.id` (wire identity), `connId` ownership, and `publicPlayer()` stripping.
-  - *Room lifecycle*: DO alarm coalescing, 30-minute private idle winddown and tombstones, 2-minute unjoined fuse, scaled race deadline and whole-race ceiling (distinct from solo `GRACE_PERIOD_MS`), 30-second reconnect grace, and 5-minute empty-room cleanup.
+  - *Room lifecycle*: DO alarm coalescing, private idle winddown and tombstones, unjoined-room fuse, scaled race deadline and whole-race ceiling (distinct from solo `GRACE_PERIOD_MS`), reconnect grace, and empty-room cleanup.
   - *Room name reservation & admission*: `allocateRoomId()` / `reserveRoomName()` and server-signed admission passes.
   - *Snapshots & handoff*: reconstructing transitions from `publicState()`, `reconcilePlayers()`, `settleRace()`, and `attachLobby` → `attachRaceUI` handoff order.
   - *Active verification & persistence*: superhuman-pace captcha lifecycle and pinning `state.lastRace` for `race_results` writes.
-- **[`docs/testing.md`](./testing.md)** — automated test suites (`npm test`: `node --test` for pure/client modules + `vitest` against real Worker/DO/D1 bindings) and the current manual multiplayer test matrix.
+- **[`docs/testing.md`](./testing.md)** — automated test suites (`npm test`) and the current manual multiplayer test matrix.
 - **[`docs/hosting-comparison.md`](./hosting-comparison.md)** — why Cloudflare Durable Objects + PartyServer was chosen.
 - **[`README.md`](../README.md)** — local development (`npm run dev`), required `.dev.vars`, and stack overview.
