@@ -572,11 +572,26 @@ describe("Self-service account deletion", { timeout: PASSWORD_TEST_TIMEOUT_MS },
       .run();
 
     const revokeCalls = [];
+    let bodyCancelled = false;
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = input instanceof Request ? input.url : String(input);
       if (url === "https://appleid.apple.com/auth/revoke") {
-        revokeCalls.push({ url, method: init.method, body: init.body, headers: init.headers });
-        return new Response(null, { status: 200 });
+        revokeCalls.push({
+          url,
+          method: init.method,
+          body: init.body,
+          headers: init.headers,
+          signal: init.signal,
+        });
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(new Uint8Array([111, 107]));
+          },
+          cancel() {
+            bodyCancelled = true;
+          },
+        });
+        return new Response(stream, { status: 200 });
       }
       throw new Error(`unexpected outbound fetch: ${url}`);
     });
@@ -593,6 +608,8 @@ describe("Self-service account deletion", { timeout: PASSWORD_TEST_TIMEOUT_MS },
     );
     expect(res.status).toBe(200);
     expect(revokeCalls).toHaveLength(1);
+    expect(revokeCalls[0].signal).toBeInstanceOf(AbortSignal);
+    expect(bodyCancelled).toBe(true);
     const params = new URLSearchParams(revokeCalls[0].body);
     expect(params.get("client_id")).toBe("com.arithmeticracer.web");
     expect(params.get("client_secret")).toBe("apple-client-secret-jwt");

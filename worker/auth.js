@@ -95,6 +95,7 @@ const PROD_ORIGIN = "https://arithmeticracer.com";
 const PROD_WORKERS_DEV_ORIGIN = "https://arithmetic-racer.albertwxu.workers.dev";
 const APPLE_ORIGIN = "https://appleid.apple.com";
 const APPLE_REVOKE_URL = "https://appleid.apple.com/auth/revoke";
+const APPLE_REVOKE_TIMEOUT_MS = 5_000;
 
 function trimmedEnv(value) {
   return typeof value === "string" ? value.trim() : "";
@@ -496,12 +497,17 @@ async function revokeAppleTokensForUser(env, userId) {
         method: "POST",
         headers: { "content-type": "application/x-www-form-urlencoded" },
         body: body.toString(),
+        signal: AbortSignal.timeout(APPLE_REVOKE_TIMEOUT_MS),
       });
-      if (!res.ok) {
-        logError(KINDS.APPLE_REVOKE_FAILED, new Error(`Apple revoke returned ${res.status}`), {
-          userId,
-          status: res.status,
-        });
+      try {
+        if (!res.ok) {
+          logError(KINDS.APPLE_REVOKE_FAILED, new Error(`Apple revoke returned ${res.status}`), {
+            userId,
+            status: res.status,
+          });
+        }
+      } finally {
+        await res.body?.cancel().catch(() => {});
       }
     } catch (err) {
       logError(KINDS.APPLE_REVOKE_FAILED, err, { userId });
