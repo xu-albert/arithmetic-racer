@@ -15,7 +15,7 @@
 export const TOUCH_KEYPAD_MEDIA_QUERY = '(pointer: coarse)';
 export const DEFAULT_MAX_DIGITS = 8;
 
-// Suppress synthetic clicks fired immediately after pointerdown so a single
+// Suppress synthetic clicks fired immediately after a pointer press so a single
 // tap never enters a digit or submits twice, while still allowing keyboard
 // (Tab + Space/Enter) and assistive-tech (VoiceOver) click activation.
 const CLICK_SUPPRESS_MS = 400;
@@ -53,12 +53,6 @@ export function applyKeypadKey(currentValue, key, { maxDigits = DEFAULT_MAX_DIGI
     return { value: value + key, submit: false };
   }
   return { value, submit: false };
-}
-
-/** True when the primary pointer is coarse (touch mobile / tablet). */
-export function isTouchKeypadDevice(win = globalThis.window) {
-  if (!win || typeof win.matchMedia !== 'function') return false;
-  return Boolean(win.matchMedia(TOUCH_KEYPAD_MEDIA_QUERY)?.matches);
 }
 
 /**
@@ -120,36 +114,47 @@ export function attachKeypad({
     btn.setAttribute('aria-label', spec.ariaLabel);
     btn.disabled = disabled;
 
-    let lastPointerDownAt = -Infinity;
+    let pressed = false;
+    let lastPointerAt = -Infinity;
 
     function onPointerDown(e) {
       if (typeof e.button === 'number' && e.button !== 0) return;
       e.preventDefault?.();
       if (disabled || input.disabled) return;
-      lastPointerDownAt = Date.now();
+      pressed = true;
+      lastPointerAt = Date.now();
       btn.classList.add('is-pressed');
       triggerKey(spec.key);
     }
 
+    function onPointerUp() {
+      if (pressed) {
+        pressed = false;
+        lastPointerAt = Date.now();
+      }
+      btn.classList.remove('is-pressed');
+    }
+
     function clearPressed() {
+      pressed = false;
       btn.classList.remove('is-pressed');
     }
 
     function onClick(e) {
-      if (Date.now() - lastPointerDownAt < CLICK_SUPPRESS_MS) return;
+      if (Date.now() - lastPointerAt < CLICK_SUPPRESS_MS) return;
       e.preventDefault?.();
       triggerKey(spec.key);
     }
 
     btn.addEventListener('pointerdown', onPointerDown);
-    btn.addEventListener('pointerup', clearPressed);
+    btn.addEventListener('pointerup', onPointerUp);
     btn.addEventListener('pointercancel', clearPressed);
     btn.addEventListener('pointerleave', clearPressed);
     btn.addEventListener('click', onClick);
 
     cleanups.push(() => {
       btn.removeEventListener('pointerdown', onPointerDown);
-      btn.removeEventListener('pointerup', clearPressed);
+      btn.removeEventListener('pointerup', onPointerUp);
       btn.removeEventListener('pointercancel', clearPressed);
       btn.removeEventListener('pointerleave', clearPressed);
       btn.removeEventListener('click', onClick);
@@ -161,7 +166,6 @@ export function attachKeypad({
 
   function applyTouchMode(active) {
     touchActive = Boolean(active);
-    root.classList.toggle('num-keypad--active', touchActive);
 
     if (touchActive && !appliedTouchAttrs) {
       origType = input.type;

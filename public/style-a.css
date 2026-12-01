@@ -1532,28 +1532,53 @@ button:disabled {
   body:has(#race:not(.hidden)) .hdr {
     min-height: 0;
     flex-wrap: nowrap;
-    gap: 0.4rem;
+    gap: 0.35rem;
     padding:
       calc(0.35rem + env(safe-area-inset-top, 0px))
-      calc(0.75rem + env(safe-area-inset-right, 0px))
+      calc(0.5rem + env(safe-area-inset-right, 0px))
       0.35rem
-      calc(0.75rem + env(safe-area-inset-left, 0px));
+      calc(0.5rem + env(safe-area-inset-left, 0px));
   }
   body:has(#race:not(.hidden)) .hdr__brand {
-    font-size: 0.95rem;
-    padding-right: 0.1rem;
+    font-size: 0.92rem;
+    padding-right: 0;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   body:has(#race:not(.hidden)) .hdr__cta {
-    gap: 0.35rem;
+    gap: 0.3rem;
+    min-width: 0;
+    flex-shrink: 0;
+  }
+  body:has(#race:not(.hidden)) .hdr__cta:has(.hdr__userbox) {
+    flex-shrink: 1;
+  }
+  body:has(#race:not(.hidden)) .hdr__userbox {
+    min-width: 0;
+    max-width: 100%;
   }
   body:has(#race:not(.hidden)) .hdr__pills {
     display: none;
   }
   body:has(#race:not(.hidden)) .hdr__btn,
   body:has(#race:not(.hidden)) .hdr__userbtn {
-    padding: 0.3rem 0.55rem;
-    font-size: 0.74rem;
+    padding: 0.3rem 0.45rem;
+    font-size: 0.72rem;
     white-space: nowrap;
+  }
+  body:has(#race:not(.hidden)) .hdr__userbtn {
+    min-width: 0;
+    max-width: 100%;
+  }
+  body:has(#race:not(.hidden)) #hdr-username {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  body:has(#race:not(.hidden)) .hdr__caret {
+    flex-shrink: 0;
   }
 
   body:has(#race:not(.hidden)) #app {

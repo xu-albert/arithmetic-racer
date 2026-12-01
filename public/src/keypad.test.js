@@ -5,7 +5,6 @@ import {
   DEFAULT_MAX_DIGITS,
   TOUCH_KEYPAD_MEDIA_QUERY,
   applyKeypadKey,
-  isTouchKeypadDevice,
   attachKeypad,
 } from './keypad.js';
 
@@ -128,15 +127,6 @@ describe('applyKeypadKey', () => {
   });
 });
 
-describe('isTouchKeypadDevice', () => {
-  test('returns true only when (pointer: coarse) matches', () => {
-    assert.equal(isTouchKeypadDevice(makeFakeWindow({ coarse: true }).win), true);
-    assert.equal(isTouchKeypadDevice(makeFakeWindow({ coarse: false }).win), false);
-    assert.equal(isTouchKeypadDevice({}), false);
-    assert.equal(isTouchKeypadDevice(null), false);
-  });
-});
-
 describe('attachKeypad', () => {
   beforeEach(() => {
     globalThis.document = {
@@ -253,6 +243,64 @@ describe('attachKeypad', () => {
     mock.timers.setTime(1180);
     keyBtn('submit').dispatch('click');
     assert.deepEqual(submitted, ['115']);
+    keypad.destroy();
+  });
+
+  test('suppresses trailing synthetic click after a long press (>= 400ms) on digit, backspace, and submit keys', () => {
+    mock.timers.enable({ apis: ['Date'], now: 1000 });
+    const { keypad, input, submitted, keyBtn } = setup({ coarse: true });
+
+    // Hold '5' for 600ms, release, then receive trailing synthetic click.
+    keyBtn('5').dispatch('pointerdown', { button: 0 });
+    mock.timers.setTime(1600);
+    keyBtn('5').dispatch('pointerup');
+    mock.timers.setTime(1610);
+    keyBtn('5').dispatch('click');
+    assert.equal(input.value, '5');
+
+    // Add '2', then hold 'backspace' for 750ms and release -> deletes only '2'.
+    mock.timers.setTime(1700);
+    keyBtn('2').dispatch('pointerdown', { button: 0 });
+    keyBtn('2').dispatch('pointerup');
+    assert.equal(input.value, '52');
+
+    mock.timers.setTime(1800);
+    keyBtn('backspace').dispatch('pointerdown', { button: 0 });
+    mock.timers.setTime(2550);
+    keyBtn('backspace').dispatch('pointerup');
+    mock.timers.setTime(2560);
+    keyBtn('backspace').dispatch('click');
+    assert.equal(input.value, '5');
+
+    // Hold 'submit' for 650ms and release -> submits once even if input is refilled before synthetic click.
+    mock.timers.setTime(2700);
+    keyBtn('submit').dispatch('pointerdown', { button: 0 });
+    input.value = '9';
+    mock.timers.setTime(3350);
+    keyBtn('submit').dispatch('pointerup');
+    mock.timers.setTime(3360);
+    keyBtn('submit').dispatch('click');
+    assert.deepEqual(submitted, ['5']);
+    assert.equal(input.value, '9');
+
+    // After the suppression window, a keyboard/assistive-tech click without pointerdown still works.
+    mock.timers.setTime(4000);
+    keyBtn('5').dispatch('click');
+    assert.equal(input.value, '95');
+
+    // A stray pointerup without a preceding pointerdown does not suppress a keyboard click.
+    keyBtn('3').dispatch('pointerup');
+    keyBtn('3').dispatch('click');
+    assert.equal(input.value, '953');
+
+    // pointercancel clears pressed state so a later stray pointerup does not suppress a keyboard click.
+    keyBtn('4').dispatch('pointerdown', { button: 0 });
+    keyBtn('4').dispatch('pointercancel');
+    mock.timers.setTime(4600);
+    keyBtn('4').dispatch('pointerup');
+    keyBtn('4').dispatch('click');
+    assert.equal(input.value, '95344');
+
     keypad.destroy();
   });
 
