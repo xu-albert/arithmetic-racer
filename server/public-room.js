@@ -9,8 +9,7 @@
 
 import {
   RaceRoom, freshState as baseFreshState, IDLE_CLEANUP_MS, COUNTDOWN_SECONDS,
-  RESULT_OUTBOX_TTL_MS, rankPlayers, publicPlayer, finalHumanRows,
-  owedResults, closeQuietly, expiredMessage,
+  rankPlayers, publicPlayer, finalHumanRows, expiredMessage,
 } from './room.js';
 import { ADMISSION_PASS_TTL_MS } from './admission-pass.js';
 import { MAX_PLAYERS, computeAutoStartDeadline } from '../public/src/auto-start.js';
@@ -486,24 +485,7 @@ export class PublicRaceRoom extends RaceRoom {
     // Tell still-attached sockets before closing so PartySocket's expiry latch
     // closes client-side instead of reconnecting in a loop.
     this.broadcast(expiredMessage(this.name));
-
-    // Carry rows still owed to D1 across teardown so an outage never drops
-    // results; otherwise delete storage and disarm the alarm completely.
-    const owed = owedResults(this.state, now);
-    this.state = this.freshState(this.name);
-    if (owed.length > 0) {
-      this.state.pendingResults = owed;
-      this.state.idleCleanupAt = now + RESULT_OUTBOX_TTL_MS;
-      await this.persist();
-      await this.scheduleNextAlarm();
-    } else {
-      await this.ctx.storage.delete('state');
-      await this.ctx.storage.deleteAlarm();
-    }
-
-    // Close sockets after state is reset and storage is cleared so any
-    // resulting onClose resolves no seat and writes nothing back to storage.
-    for (const c of this.getConnections()) closeQuietly(c, 'room expired');
+    await this.reclaimRoom(now);
     return true;
   }
 

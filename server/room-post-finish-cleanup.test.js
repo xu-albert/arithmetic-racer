@@ -26,12 +26,14 @@ import {
 import {
   PRIVATE_ROOM_IDLE_MS,
   RESULT_OUTBOX_TTL_MS,
+  ROOM_MAX_AGE_MS,
 } from "./room.js";
 import {
   ADMISSION_PASS_TTL_MS,
   issueAdmissionPass,
 } from "./admission-pass.js";
 import {
+  EXPIRED_ROOM_STATE,
   ROOM_EXPIRED_TYPE,
   INVITE_EXPIRED_REASON,
 } from "../public/src/room-expiry.js";
@@ -299,9 +301,16 @@ describe("PublicRaceRoom — post-finish cleanup", () => {
       expect(room.state.players).toEqual([]);
       const stored = await room.ctx.storage.get("state");
       expect(stored).toBeTruthy();
+      expect(stored.state).toBe(EXPIRED_ROOM_STATE);
+      expect(stored.expiredAt).toBeGreaterThan(0);
       expect(stored.pendingResults).toHaveLength(2);
       expect(stored.idleCleanupAt).toBeGreaterThan(Date.now());
       expect(stored.idleCleanupAt).toBeLessThanOrEqual(Date.now() + RESULT_OUTBOX_TTL_MS + 1000);
+
+      // Cold wake on the outbox stub preserves the tombstone and owed rows.
+      await room.onStart();
+      expect(room.state.state).toBe(EXPIRED_ROOM_STATE);
+      expect(room.state.pendingResults).toHaveLength(2);
 
       // Once D1 recovers, the owed rows land and cleanup then deletes storage.
       restore();
@@ -313,6 +322,165 @@ describe("PublicRaceRoom — post-finish cleanup", () => {
       room.state.idleCleanupAt = Date.now() - 1;
       await room.onAlarm();
       expect(await room.ctx.storage.get("state")).toBeUndefined();
+      expect(await room.ctx.storage.getAlarm()).toBeNull();
+    });
+  });
+
+  it("refuses stale-pass reconnects while a post-finish outbox stub waits for D1 or idle cleanup", async () => {
+    const name = "m-pfc-outbox-stale-" + crypto.randomUUID();
+    const a = makeConn("a");
+    await withRoom(env.PublicRaceRoom, name, [a], async (room, { settled }) => {
+      await join(room, a, "Alice", { difficulty: "medium" });
+      const restore = breakD1(room);
+      await startAndFinishPublicRace(room, [a], settled);
+      expect(room.state.pendingResults).toHaveLength(1);
+
+      room.state.postFinishCleanupAt = Date.now() - 1;
+      await room.onAlarm();
+      expect(room.state.state).toBe(EXPIRED_ROOM_STATE);
+      expect(room.state.expiredAt).toBeGreaterThan(0);
+      restore();
+    });
+
+    const stalePass = await issueAdmissionPass(env, name, "public", {
+      now: Date.now() - POST_FINISH_CLEANUP_MS - 1000,
+    });
+    const attemptWs = async (admission) => {
+      const qs = admission ? `?admission=${encodeURIComponent(admission)}` : "";
+      const res = await SELF.fetch(
+        `https://cleanup.test/parties/public-race-room/${name}${qs}`,
+        { headers: { Upgrade: "websocket" } },
+      );
+      expect(res.status).toBe(101);
+      const ws = res.webSocket;
+      const msgs = [];
+      let closed = false;
+      ws.addEventListener("message", (e) => { msgs.push(JSON.parse(e.data)); });
+      ws.addEventListener("close", () => { closed = true; });
+      ws.accept();
+      for (let i = 0; i < 100 && !closed; i++) await tick(10);
+      return { msgs, closed };
+    };
+
+    const whileOwed = await attemptWs(stalePass);
+    expect(whileOwed.closed).toBe(true);
+    expect(whileOwed.msgs).toEqual([{ type: ROOM_EXPIRED_TYPE, reason: INVITE_EXPIRED_REASON, roomId: name }]);
+
+    const stub = env.PublicRaceRoom.get(env.PublicRaceRoom.idFromName(name));
+    await runInDurableObject(stub, async (room) => {
+      expect(room.state.state).toBe(EXPIRED_ROOM_STATE);
+      expect(room.state.players).toEqual([]);
+      expect(room.state.pendingResults).toHaveLength(1);
+      expect(room.state.idleCleanupAt).toBeGreaterThan(Date.now());
+
+      // Drain the outbox while idleCleanupAt is still in the future.
+      room.state.pendingResults[0].nextAttemptAt = Date.now() - 1;
+      await room.onAlarm();
+      expect(room.state.pendingResults).toHaveLength(0);
+      expect(await rowsForRoom(name)).toHaveLength(1);
+    });
+
+    // Even after pendingResults drains, the stub remains expired until deleted.
+    const afterDrain = await attemptWs(stalePass);
+    expect(afterDrain.closed).toBe(true);
+    expect(afterDrain.msgs).toEqual([{ type: ROOM_EXPIRED_TYPE, reason: INVITE_EXPIRED_REASON, roomId: name }]);
+
+    const noPass = await attemptWs(null);
+    expect(noPass.closed).toBe(true);
+    expect(noPass.msgs).toEqual([{ type: ROOM_EXPIRED_TYPE, reason: INVITE_EXPIRED_REASON, roomId: name }]);
+  });
+
+  it("marks empty-room idle-cleanup outbox stubs expired so neither stale nor fresh passes resurrect the room", async () => {
+    const name = "m-pfc-idle-outbox-" + crypto.randomUUID();
+    const a = makeConn("a");
+    await withRoom(env.PublicRaceRoom, name, [a], async (room, { settled }) => {
+      await join(room, a, "Alice", { difficulty: "medium" });
+      const restore = breakD1(room);
+      await startAndFinishPublicRace(room, [a], settled);
+      await room.removePlayer(room.playerFor(a).id);
+      expect(room.state.players).toEqual([]);
+
+      room.state.idleCleanupAt = Date.now() - 1;
+      await room.onAlarm();
+      const stored = await room.ctx.storage.get("state");
+      expect(stored.state).toBe(EXPIRED_ROOM_STATE);
+      expect(stored.expiredAt).toBeGreaterThan(0);
+      expect(stored.pendingResults).toHaveLength(1);
+      restore();
+    });
+
+    const stalePass = await issueAdmissionPass(env, name, "public", {
+      now: Date.now() - POST_FINISH_CLEANUP_MS - 1000,
+    });
+    const freshPass = await issueAdmissionPass(env, name, "public");
+    for (const [pass, expectedReason] of [[stalePass, INVITE_EXPIRED_REASON], [freshPass, "idle"]]) {
+      const res = await SELF.fetch(
+        `https://cleanup.test/parties/public-race-room/${name}?admission=${encodeURIComponent(pass)}`,
+        { headers: { Upgrade: "websocket" } },
+      );
+      expect(res.status).toBe(101);
+      const ws = res.webSocket;
+      const msgs = [];
+      let closed = false;
+      ws.addEventListener("message", (e) => { msgs.push(JSON.parse(e.data)); });
+      ws.addEventListener("close", () => { closed = true; });
+      ws.accept();
+      for (let i = 0; i < 100 && !closed; i++) await tick(10);
+      expect(closed).toBe(true);
+      expect(msgs).toEqual([{ type: ROOM_EXPIRED_TYPE, reason: expectedReason, roomId: name }]);
+    }
+
+    const stub = env.PublicRaceRoom.get(env.PublicRaceRoom.idFromName(name));
+    const storedAfter = await runInDurableObject(stub, (_room, ctx) => ctx.storage.get("state"));
+    expect(storedAfter.state).toBe(EXPIRED_ROOM_STATE);
+    expect(storedAfter.players).toEqual([]);
+    expect(storedAfter.pendingResults).toHaveLength(1);
+  });
+
+  it("disarms the alarm when public idle cleanup deletes state on the same tick drainRaceResults empties the outbox", async () => {
+    const a = makeConn("a");
+    await withPublicRoom([a], async (room, { settled }) => {
+      await join(room, a, "Alice", { difficulty: "medium" });
+      const restore = breakD1(room);
+      await startAndFinishPublicRace(room, [a], settled);
+      expect(room.state.pendingResults).toHaveLength(1);
+
+      room.state.postFinishCleanupAt = Date.now() - 1;
+      await room.onAlarm();
+      expect(room.state.state).toBe(EXPIRED_ROOM_STATE);
+      expect(room.state.pendingResults).toHaveLength(1);
+
+      // D1 recovers on the exact alarm tick where idleCleanupAt is also due:
+      // drainRaceResults() re-arms an alarm at idleCleanupAt before idle
+      // cleanup deletes storage, so idle cleanup must delete the alarm too.
+      restore();
+      const past = Date.now() - 1;
+      room.state.pendingResults[0].nextAttemptAt = past;
+      room.state.idleCleanupAt = past;
+      await room.onAlarm();
+
+      expect(await rowsForRoom(room.name)).toHaveLength(1);
+      expect(await room.ctx.storage.get("state")).toBeUndefined();
+      expect(await room.ctx.storage.getAlarm()).toBeNull();
+    });
+  });
+
+  it("disarms the alarm when the 24h ceiling reclaims an empty public room", async () => {
+    const a = makeConn("a");
+    await withPublicRoom([a], async (room) => {
+      await join(room, a, "Alice", { difficulty: "medium" });
+      await room.removePlayer(room.playerFor(a).id);
+      expect(room.state.players).toEqual([]);
+
+      // Future idleCleanupAt keeps an alarm armed when the 24h ceiling fires.
+      room.state.createdAt = Date.now() - ROOM_MAX_AGE_MS - 1000;
+      room.state.idleCleanupAt = Date.now() + 60_000;
+      await room.scheduleNextAlarm();
+      expect(await room.ctx.storage.getAlarm()).not.toBeNull();
+
+      await room.onAlarm();
+      expect(await room.ctx.storage.get("state")).toBeUndefined();
+      expect(await room.ctx.storage.getAlarm()).toBeNull();
     });
   });
 
