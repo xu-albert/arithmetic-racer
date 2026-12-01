@@ -93,7 +93,7 @@ export const RESULT_RETRY_MS = 30 * 1000;
 export const RESULT_OUTBOX_TTL_MS = 60 * 60 * 1000;
 
 /** The outbox entries in `state` still inside their retry window at `now`. */
-export function owedResults(state, now) {
+function owedResults(state, now) {
   return (state?.pendingResults ?? []).filter((e) => e.raceAt + RESULT_OUTBOX_TTL_MS > now);
 }
 
@@ -146,7 +146,7 @@ const MESSAGE_HANDLERS = new Map([
   ['rematch', (room, conn) => room.handleRematch(conn)],
 ]);
 
-export function closeQuietly(connection, reason) {
+function closeQuietly(connection, reason) {
   // The socket may already be gone (hibernated peer, half-open close); a throw
   // here would abort the winddown for every other connection.
   try {
@@ -718,6 +718,10 @@ export class RaceRoom extends Server {
 
     // Idle cleanup.
     if (this.state.idleCleanupAt != null && this.state.idleCleanupAt <= now && this.state.players.length === 0) {
+      if (!this.expiresWhenIdle()) {
+        await this.reclaimRoom(now);
+        return;
+      }
       const idleSince = this.state.lastActivityAt;
       const incarnation = this.state.incarnation ?? null;
       // Rows still owed to D1 outlive the room that ran the race: carry the
@@ -729,29 +733,15 @@ export class RaceRoom extends Server {
         this.state.pendingResults = owed;
         this.state.idleCleanupAt = now + RESULT_OUTBOX_TTL_MS;
       }
-      if (this.expiresWhenIdle()) {
-        // The room is reborn empty, not active: keep measuring the winddown
-        // from the last real activity, or this reset would silently hand it a
-        // fresh 30 minutes every time it emptied out. Keep its incarnation too:
-        // the room has not wound down, so its invite link stays valid until it
-        // does.
-        this.state.lastActivityAt = idleSince ?? now;
-        this.state.incarnation = incarnation;
-        await this.persist();
-        await this.scheduleNextAlarm();
-        return;
-      }
-      if (this.state.pendingResults.length > 0) {
-        // A public room is reclaimed by deleting its storage; with rows still
-        // owed that delete is the loss the outbox exists to prevent, so keep
-        // a stub state until the queue settles or expires.
-        await this.persist();
-        await this.scheduleNextAlarm();
-        return;
-      }
-      await this.ctx.storage.delete('state');
-      for (const c of this.getConnections()) closeQuietly(c, 'room expired');
-      // Don't broadcast; nobody's listening.
+      // The room is reborn empty, not active: keep measuring the winddown
+      // from the last real activity, or this reset would silently hand it a
+      // fresh 30 minutes every time it emptied out. Keep its incarnation too:
+      // the room has not wound down, so its invite link stays valid until it
+      // does.
+      this.state.lastActivityAt = idleSince ?? now;
+      this.state.incarnation = incarnation;
+      await this.persist();
+      await this.scheduleNextAlarm();
       return;
     }
 
@@ -763,9 +753,7 @@ export class RaceRoom extends Server {
         await this.expireRoom(now);
         return;
       }
-      await this.ctx.storage.delete('state');
-      this.state = this.freshState(this.name);
-      for (const c of this.getConnections()) closeQuietly(c, 'room expired');
+      await this.reclaimRoom(now);
       return;
     }
 
@@ -1809,6 +1797,23 @@ export class RaceRoom extends Server {
     if (owed.length > 0) {
       await this.scheduleNextAlarm();
     } else {
+      await this.ctx.storage.deleteAlarm();
+    }
+    for (const c of this.getConnections()) closeQuietly(c, 'room expired');
+  }
+
+  async reclaimRoom(now = Date.now()) {
+    const owed = owedResults(this.state, now);
+    this.state = this.freshState(this.name);
+    if (owed.length > 0) {
+      this.state.state = EXPIRED_ROOM_STATE;
+      this.state.expiredAt = now;
+      this.state.pendingResults = owed;
+      this.state.idleCleanupAt = now + RESULT_OUTBOX_TTL_MS;
+      await this.persist();
+      await this.scheduleNextAlarm();
+    } else {
+      await this.ctx.storage.delete('state');
       await this.ctx.storage.deleteAlarm();
     }
     for (const c of this.getConnections()) closeQuietly(c, 'room expired');
