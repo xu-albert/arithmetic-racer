@@ -93,7 +93,7 @@ export const RESULT_RETRY_MS = 30 * 1000;
 export const RESULT_OUTBOX_TTL_MS = 60 * 60 * 1000;
 
 /** The outbox entries in `state` still inside their retry window at `now`. */
-function owedResults(state, now) {
+export function owedResults(state, now) {
   return (state?.pendingResults ?? []).filter((e) => e.raceAt + RESULT_OUTBOX_TTL_MS > now);
 }
 
@@ -146,7 +146,7 @@ const MESSAGE_HANDLERS = new Map([
   ['rematch', (room, conn) => room.handleRematch(conn)],
 ]);
 
-function closeQuietly(connection, reason) {
+export function closeQuietly(connection, reason) {
   // The socket may already be gone (hibernated peer, half-open close); a throw
   // here would abort the winddown for every other connection.
   try {
@@ -709,6 +709,12 @@ export class RaceRoom extends Server {
     if ((this.state.pendingResults ?? []).some((e) => e.nextAttemptAt == null || e.nextAttemptAt <= now)) {
       await this.drainRaceResults();
     }
+
+    // Post-finish cleanup (public rooms only): evict still-attached sockets and
+    // reclaim storage once the results-viewing window closes, without gating on
+    // players.length === 0. Runs after captcha resolution and outbox drain so
+    // no owed row is lost.
+    if (await this.cleanupAfterFinish(now)) return;
 
     // Idle cleanup.
     if (this.state.idleCleanupAt != null && this.state.idleCleanupAt <= now && this.state.players.length === 0) {
@@ -1701,17 +1707,27 @@ export class RaceRoom extends Server {
    */
   onRaceStarted() {}
 
+  /**
+   * Hook: reclaim a finished room even while sockets remain attached. Private
+   * rooms return false — their host can rematch and the 30-minute idle winddown
+   * already bounds them. PublicRaceRoom overrides this to evict idle
+   * post-finish sockets and delete DO storage after POST_FINISH_CLEANUP_MS.
+   */
+  async cleanupAfterFinish(/* now */) {
+    return false;
+  }
+
   publicState() {
     // Strip server-only Player fields (attempts/streak counters, identity), the
     // captcha table (seeds, answers, held result rows), the result outbox
     // (row payloads carry deviceId/userId), the unjoined flag (a lifecycle
     // detail no client acts on), the admission incarnation nonce (server-only),
-    // and the public room's pending lobby release (router bookkeeping; only
-    // PublicRaceRoom carries it) before broadcasting. `serverNow` is the room's
-    // clock at send, for a client reading race time off `raceStartedAt`
-    // (remote-runner.js).
+    // and the public room's pending lobby release / post-finish cleanup
+    // deadline (server bookkeeping; only PublicRaceRoom carries them) before
+    // broadcasting. `serverNow` is the room's clock at send, for a client
+    // reading race time off `raceStartedAt` (remote-runner.js).
     const {
-      captchaChallenges, unjoined, pendingResults, pendingLobbyRelease, incarnation,
+      captchaChallenges, unjoined, pendingResults, pendingLobbyRelease, postFinishCleanupAt, incarnation,
       ...rest
     } = this.state;
     return { ...rest, players: this.state.players.map(publicPlayer), serverNow: Date.now() };
