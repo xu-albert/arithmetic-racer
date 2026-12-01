@@ -31,6 +31,8 @@ const SEQ = [
 function fakeEl(tag = 'div') {
   const classes = new Set();
   const selectorCache = new Map();
+  const attrs = new Map();
+  const listeners = new Map();
   const el = {
     tag,
     classes,
@@ -39,6 +41,8 @@ function fakeEl(tag = 'div') {
     className: '',
     value: '',
     disabled: false,
+    readOnly: false,
+    inputMode: '',
     offsetHeight: 20,
     style: { props: {}, setProperty: (k, v) => { el.style.props[k] = v; } },
     classList: {
@@ -53,9 +57,27 @@ function fakeEl(tag = 'div') {
     },
     append: (...kids) => el.children.push(...kids),
     remove: () => {},
-    setAttribute: () => {},
-    addEventListener: () => {},
-    removeEventListener: () => {},
+    setAttribute: (k, v) => { attrs.set(k, String(v)); },
+    getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+    hasAttribute: (k) => attrs.has(k),
+    removeAttribute: (k) => { attrs.delete(k); },
+    addEventListener: (type, fn) => {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener: (type, fn) => {
+      listeners.get(type)?.delete(fn);
+    },
+    dispatch: (type, event = {}) => {
+      let prevented = false;
+      const ev = {
+        ...event,
+        preventDefault() { prevented = true; },
+        get defaultPrevented() { return prevented; },
+      };
+      for (const fn of [...(listeners.get(type) ?? [])]) fn(ev);
+      return ev;
+    },
     focus: () => {},
     // The only element asked for descendants by selector is #problem-queue
     // ('.queue-item'), and it wants the ones it was just appended.
@@ -772,6 +794,74 @@ describe('the catch-up drain pause', () => {
 
     assert.ok(screen.podium.children.some((li) => li.textContent.includes('PodiumAlice (you)')));
     assert.ok(!screen.podium.children.some((li) => li.textContent.includes('Hp-2 (you)')));
+    screen.cleanup();
+  });
+});
+
+describe('mobile touch keypad on the race screen', () => {
+  test('submits answers via pointerdown + explicit Submit without auto-submitting', () => {
+    globalThis.window.matchMedia = () => ({
+      matches: true,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    });
+    const multiSeq = [
+      { problem: '6 × 7', answer: 42 },
+      { problem: '10 + 5', answer: 15 },
+    ];
+    const screen = openRaceScreen(racingState({
+      raceLength: multiSeq.length,
+      problemSequence: multiSeq,
+      players: [player('p-1', { score: 0 }), player(ME, { score: 0 })],
+    }));
+
+    const keypadEl = screen.screens.race.children.find((c) => c.id === 'race-keypad');
+    assert.ok(keypadEl, 'mounts #race-keypad inside #race');
+    const keyBtn = (k) => keypadEl.children.find((b) => b.dataset.key === k);
+
+    assert.equal(screen.input.readOnly, true, 'suppresses OS soft keyboard on coarse pointer');
+    assert.equal(screen.input.inputMode, 'none');
+
+    // Type '4', '9', backspace -> '4', '2' -> still score 0 until explicit Submit!
+    keyBtn('4').dispatch('pointerdown', { button: 0 });
+    keyBtn('9').dispatch('pointerdown', { button: 0 });
+    keyBtn('backspace').dispatch('pointerdown', { button: 0 });
+    keyBtn('2').dispatch('pointerdown', { button: 0 });
+    assert.equal(screen.input.value, '42');
+    assert.equal(screen.score.textContent, '0 / 2', 'no mobile-only auto-submit');
+
+    keyBtn('submit').dispatch('pointerdown', { button: 0 });
+    assert.equal(screen.score.textContent, '1 / 2');
+    assert.equal(screen.input.value, '');
+
+    // Hardware keyboard on a touch device (e.g. iPad + Bluetooth keyboard) still submits via Enter.
+    screen.input.dispatch('keydown', { key: '1' });
+    screen.input.dispatch('keydown', { key: '5' });
+    assert.equal(screen.input.value, '15');
+    screen.input.dispatch('keydown', { key: 'Enter' });
+    assert.equal(screen.score.textContent, '2 / 2');
+    assert.equal(screen.input.disabled, true);
+    assert.equal(keyBtn('1').disabled, true, 'keypad disables when racer finishes');
+
+    screen.cleanup();
+  });
+
+  test('disables the keypad while dropped or catching up', () => {
+    globalThis.window.matchMedia = () => ({
+      matches: true,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    });
+    const screen = openRaceScreen(racingState({
+      players: [player('p-1', { score: 1 }), player(ME, { score: 1, dropped: true })],
+    }));
+    const keypadEl = screen.screens.race.children.find((c) => c.id === 'race-keypad');
+    const keyBtn = (k) => keypadEl.children.find((b) => b.dataset.key === k);
+
+    assert.equal(screen.input.disabled, true);
+    assert.equal(keyBtn('4').disabled, true);
+    keyBtn('4').dispatch('pointerdown', { button: 0 });
+    assert.equal(screen.input.value, '');
     screen.cleanup();
   });
 });
