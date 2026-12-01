@@ -149,7 +149,7 @@ that hold it together:
   places such state is born both mark `state.unjoined` and arm the alarm:
   `reserveRoomName()`, and `onStart()` on a fresh mint. The second one is not
   optional — partyserver runs `onStart` before it looks at the `Upgrade` header,
-  so a plain `GET /parties/race-room/<name>` carrying an unexpired pass
+  so a plain `GET /parties/race-room/<name>` carrying an unexpired nonceless pass
   persists a lobby and then 404s, and unmarked those rows would 503 every real
   creation for good.
   An unjoined room winds down after `UNJOINED_ROOM_IDLE_MS` (2 min) instead of
@@ -172,17 +172,20 @@ not a name we own. Coverage: `server/room-allocation.test.js`.
 
 Private rooms are **unlisted, not account-controlled**, and that is a deliberate
 product decision rather than a gap to close: the room name is still cheap to
-enumerate, but a *new* seat needs a server-signed admission pass for that room
-and mode. It rides in the invite link; the Worker checks it on every
-`/parties/*` request (and caps those per IP) and hands the room its verdict. A
-seat is its own admission: a `hello` presenting a seated racerId reconnects
-with or without a pass, so open pages survive a deploy. The pass's 10-minute
-expiry bounds only creating or reviving room state — `RaceRoom.fetch` refuses,
-before `onStart` can mint anything, whatever is not a fresh pass when the room
-has no live state, and a pass-less request when it has no human seat. Reserving
-fixes who *creates* a room, while the pass stops a guessed name from minting
-room state or seating a bot. Do not add a join capability, invite code or
-account admission check without a fresh decision.
+enumerate, but a *new* seat needs a server-signed admission pass for that room,
+mode, and (for private rooms) reserved incarnation. It rides in the invite link;
+the Worker checks it on every `/parties/*` request (and caps those per IP) and
+hands the room its verdict and verified incarnation nonce. A seat is its own
+admission: a `hello` presenting a seated racerId reconnects with or without a
+pass, so open pages survive a deploy. The pass's 10-minute expiry bounds only
+creating or reviving unreserved/public room state — `RaceRoom.fetch` refuses,
+before `onStart` can mint anything, anything other than a fresh nonceless pass
+when the room has no live state, any pass whose incarnation does not match a
+live room's, and a pass-less request when it has no human seat. Reserving fixes
+who *creates* a room, while the pass stops a guessed name or earlier incarnation
+from minting room state, entering a stranger's reused room, or seating a bot. Do
+not add a join capability, invite code or account admission check without a
+fresh decision.
 
 ## Every one-shot room broadcast needs a snapshot equivalent
 

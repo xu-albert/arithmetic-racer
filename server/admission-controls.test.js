@@ -1,7 +1,8 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
 import { env, SELF, runInDurableObject } from "cloudflare:test";
-import { issueAdmissionPass } from "./admission-pass.js";
-import { EXPIRED_ROOM_TTL_MS } from "./room.js";
+import worker from "./server.js";
+import { issueAdmissionPass, ADMISSION_NONCE_HEADER } from "./admission-pass.js";
+import { EXPIRED_ROOM_TTL_MS, IDLE_CLEANUP_MS, UNJOINED_ROOM_IDLE_MS, ROOM_MAX_AGE_MS } from "./room.js";
 import {
   EXPIRED_ROOM_STATE, ROOM_EXPIRED_TYPE, INVITE_EXPIRED_REASON, INVITE_INVALID_REASON,
 } from "../public/src/room-expiry.js";
@@ -13,7 +14,8 @@ const privateRoom = (name) => env.RaceRoom.get(env.RaceRoom.idFromName(name));
 const publicRoom = (name) => env.PublicRaceRoom.get(env.PublicRaceRoom.idFromName(name));
 
 /** A pass for `name` issued `ageMs` ago; past ADMISSION_PASS_TTL_MS it is stale. */
-const passAged = (name, mode, ageMs) => issueAdmissionPass(env, name, mode, Date.now() - ageMs);
+const passAged = (name, mode, ageMs, incarnation = null) =>
+  issueAdmissionPass(env, name, mode, { now: Date.now() - ageMs, incarnation });
 
 /**
  * Runs a rate-limit flood inside one limiter window. The local ratelimit
@@ -33,8 +35,10 @@ async function inOneWindow(flood) {
 const partyUrl = (party, roomId, admission) =>
   `https://admission.test/parties/${party}/${roomId}${admission ? `?admission=${encodeURIComponent(admission)}` : ""}`;
 
-async function open(party, roomId, admission) {
-  const res = await SELF.fetch(partyUrl(party, roomId, admission), { headers: { Upgrade: "websocket" } });
+async function open(party, roomId, admission, extraHeaders = {}) {
+  const res = await SELF.fetch(partyUrl(party, roomId, admission), {
+    headers: { Upgrade: "websocket", ...extraHeaders },
+  });
   expect(res.status).toBe(101);
   const ws = res.webSocket;
   const messages = [];
@@ -82,13 +86,13 @@ describe("nothing without a pass creates a room or takes a new seat", () => {
     const name = `adm-nopass-${crypto.randomUUID()}`;
     await expectRefused(await open("race-room", name), name, INVITE_EXPIRED_REASON);
     // Nothing was written under the name, so a real creation still gets it.
-    expect(await privateRoom(name).reserveRoomName()).toBe(true);
+    expect(await privateRoom(name).reserveRoomName()).toEqual(expect.any(String));
   });
 
   it("refuses a plain request without a pass before the room can mint state", async () => {
     const name = `adm-get-${crypto.randomUUID()}`;
     expect((await SELF.fetch(partyUrl("race-room", name))).status).toBe(403);
-    expect(await privateRoom(name).reserveRoomName()).toBe(true);
+    expect(await privateRoom(name).reserveRoomName()).toEqual(expect.any(String));
   });
 
   it("never creates a public room at a name the matchmaker did not hand out", async () => {
@@ -103,8 +107,9 @@ describe("nothing without a pass creates a room or takes a new seat", () => {
 
   it("refuses a new entrant with no pass for the room at hello, even while it is live", async () => {
     const name = `adm-other-${crypto.randomUUID()}`;
-    expect(await privateRoom(name).reserveRoomName()).toBe(true);
-    const host = await open("race-room", name, await issueAdmissionPass(env, name, "private"));
+    const incarnation = await privateRoom(name).reserveRoomName();
+    expect(incarnation).toEqual(expect.any(String));
+    const host = await open("race-room", name, await issueAdmissionPass(env, name, "private", { incarnation }));
     host.hello("Host");
     await host.wait((m) => m.type === "hello-ack");
 
@@ -123,7 +128,7 @@ describe("nothing without a pass creates a room or takes a new seat", () => {
 
   it("does not let a pass-less socket keep a room nobody has joined alive", async () => {
     const name = `adm-unjoined-${crypto.randomUUID()}`;
-    expect(await privateRoom(name).reserveRoomName()).toBe(true);
+    expect(await privateRoom(name).reserveRoomName()).toEqual(expect.any(String));
     const before = (await storedState(privateRoom(name))).lastActivityAt;
     await tick(5);
     await expectRefused(await open("race-room", name), name, INVITE_INVALID_REASON);
@@ -200,9 +205,10 @@ describe("nothing without a pass creates a room or takes a new seat", () => {
 describe("a seat is its own admission", () => {
   it("lets a seated racer reconnect with no pass at all", async () => {
     const name = `adm-seat-${crypto.randomUUID()}`;
-    expect(await privateRoom(name).reserveRoomName()).toBe(true);
+    const incarnation = await privateRoom(name).reserveRoomName();
+    expect(incarnation).toEqual(expect.any(String));
     const racerId = crypto.randomUUID();
-    const first = await open("race-room", name, await issueAdmissionPass(env, name, "private"));
+    const first = await open("race-room", name, await issueAdmissionPass(env, name, "private", { incarnation }));
     first.hello("Host", racerId);
     const { playerId } = await first.wait((m) => m.type === "hello-ack");
     first.close();
@@ -225,12 +231,13 @@ describe("a seat is its own admission", () => {
 describe("a pass's expiry bounds only creating or reviving a room", () => {
   it("lets a 30-minute-old invite join a live room", async () => {
     const name = `adm-old-invite-${crypto.randomUUID()}`;
-    expect(await privateRoom(name).reserveRoomName()).toBe(true);
-    const host = await open("race-room", name, await issueAdmissionPass(env, name, "private"));
+    const incarnation = await privateRoom(name).reserveRoomName();
+    expect(incarnation).toEqual(expect.any(String));
+    const host = await open("race-room", name, await issueAdmissionPass(env, name, "private", { incarnation }));
     host.hello("Host");
     await host.wait((m) => m.type === "hello-ack");
 
-    const guest = await open("race-room", name, await passAged(name, "private", 30 * MINUTE));
+    const guest = await open("race-room", name, await passAged(name, "private", 30 * MINUTE, incarnation));
     guest.hello("Guest");
     await guest.wait((m) => m.type === "hello-ack");
     await runInDurableObject(privateRoom(name), async (room) => {
@@ -260,7 +267,7 @@ describe("a pass's expiry bounds only creating or reviving a room", () => {
     const stale = await passAged(name, "private", 11 * MINUTE);
     await expectRefused(await open("race-room", name, stale), name, INVITE_EXPIRED_REASON);
     expect((await SELF.fetch(partyUrl("race-room", name, stale))).status).toBe(403);
-    expect(await privateRoom(name).reserveRoomName()).toBe(true);
+    expect(await privateRoom(name).reserveRoomName()).toEqual(expect.any(String));
 
     const publicName = `m-adm-stale-${crypto.randomUUID()}`;
     const stalePublic = await passAged(publicName, "public", 11 * MINUTE);
@@ -270,7 +277,7 @@ describe("a pass's expiry bounds only creating or reviving a room", () => {
 
   it("does not let a stale pass revive a room that is gone, though a fresh one may", async () => {
     const name = `adm-stale-revive-${crypto.randomUUID()}`;
-    expect(await privateRoom(name).reserveRoomName()).toBe(true);
+    expect(await privateRoom(name).reserveRoomName()).toEqual(expect.any(String));
     await runInDurableObject(privateRoom(name), async (room) => {
       if (!room.state) await room.onStart();
       await room.expireRoom();
@@ -312,6 +319,309 @@ describe("a pass's expiry bounds only creating or reviving a room", () => {
     const name = `adm-bypass-${crypto.randomUUID()}`;
     const res = await privateRoom(name).fetch(new Request(partyUrl("race-room", name)));
     expect(res.status).toBe(403);
-    expect(await privateRoom(name).reserveRoomName()).toBe(true);
+    expect(await privateRoom(name).reserveRoomName()).toEqual(expect.any(String));
+  });
+});
+
+describe("a pass is bound to one room incarnation", () => {
+  it("rejects incarnation 1's pass (fresh and stale) once incarnation 2 reuses the room name", async () => {
+    const name = `adm-inc-reuse-${crypto.randomUUID()}`;
+
+    // Incarnation 1 is reserved, played, and winds down.
+    const inc1 = await privateRoom(name).reserveRoomName();
+    expect(inc1).toEqual(expect.any(String));
+    const pass1Fresh = await issueAdmissionPass(env, name, "private", { incarnation: inc1 });
+    const pass1Stale = await passAged(name, "private", 30 * MINUTE, inc1);
+
+    const creator1 = await open("race-room", name, pass1Fresh);
+    creator1.hello("FirstHost");
+    await creator1.wait((m) => m.type === "hello-ack");
+    creator1.close();
+    await tick(20);
+
+    await runInDurableObject(privateRoom(name), async (room) => {
+      await room.expireRoom();
+    });
+    expect((await storedState(privateRoom(name))).state).toBe(EXPIRED_ROOM_STATE);
+
+    // Incarnation 2 reuses the same room name for a stranger.
+    const inc2 = await privateRoom(name).reserveRoomName();
+    expect(inc2).toEqual(expect.any(String));
+    expect(inc2).not.toBe(inc1);
+    const pass2 = await issueAdmissionPass(env, name, "private", { incarnation: inc2 });
+
+    // Before the stranger even joins: neither fresh nor stale pass1 can enter
+    // or bump the unjoined room's idle clock.
+    const beforeActivity = (await storedState(privateRoom(name))).lastActivityAt;
+    await tick(5);
+    await expectRefused(await open("race-room", name, pass1Fresh), name, INVITE_EXPIRED_REASON);
+    await expectRefused(await open("race-room", name, pass1Stale), name, INVITE_EXPIRED_REASON);
+    expect((await storedState(privateRoom(name))).lastActivityAt).toBe(beforeActivity);
+
+    // Stranger joins incarnation 2 with pass2.
+    const stranger = await open("race-room", name, pass2);
+    stranger.hello("StrangerHost");
+    await stranger.wait((m) => m.type === "hello-ack");
+
+    // Even with a human seated in incarnation 2, incarnation 1's passes are
+    // refused before receiving publicState() or seating anyone.
+    await expectRefused(await open("race-room", name, pass1Fresh), name, INVITE_EXPIRED_REASON);
+    await expectRefused(await open("race-room", name, pass1Stale), name, INVITE_EXPIRED_REASON);
+
+    // Stranger's friend carrying incarnation 2's pass joins normally.
+    const friend = await open("race-room", name, pass2);
+    friend.hello("Friend");
+    await friend.wait((m) => m.type === "hello-ack");
+
+    await runInDurableObject(privateRoom(name), async (room) => {
+      expect(room.state.players.map((p) => p.handle).sort()).toEqual(["Friend", "StrangerHost"]);
+    });
+    stranger.close();
+    friend.close();
+  });
+
+  it("blocks an unjoined room's still-fresh pass from reviving the tombstone or entering incarnation 2", async () => {
+    const name = `adm-inc-unjoined-${crypto.randomUUID()}`;
+    const inc1 = await privateRoom(name).reserveRoomName();
+    const pass1 = await issueAdmissionPass(env, name, "private", { incarnation: inc1 });
+
+    // Unjoined room winds down after 2 minutes while pass1's 10-minute TTL is
+    // still fresh.
+    await runInDurableObject(privateRoom(name), async (room) => {
+      if (!room.state) await room.onStart();
+      room.state.lastActivityAt = Date.now() - UNJOINED_ROOM_IDLE_MS - 1000;
+      await room.onAlarm();
+      expect(room.state.state).toBe(EXPIRED_ROOM_STATE);
+    });
+
+    // Still-fresh pass1 cannot revive the tombstone.
+    await expectRefused(await open("race-room", name, pass1), name, INVITE_EXPIRED_REASON);
+    expect((await SELF.fetch(partyUrl("race-room", name, pass1))).status).toBe(403);
+    expect((await storedState(privateRoom(name))).state).toBe(EXPIRED_ROOM_STATE);
+
+    // Stranger reserves the same name for incarnation 2; pass1 is still refused
+    // while incarnation 2's pass works.
+    const inc2 = await privateRoom(name).reserveRoomName();
+    expect(inc2).not.toBe(inc1);
+    const pass2 = await issueAdmissionPass(env, name, "private", { incarnation: inc2 });
+    await expectRefused(await open("race-room", name, pass1), name, INVITE_EXPIRED_REASON);
+
+    const creator2 = await open("race-room", name, pass2);
+    creator2.hello("Creator2");
+    await creator2.wait((m) => m.type === "hello-ack");
+    creator2.close();
+  });
+
+  it("preserves a private room's incarnation across the 5-minute empty-room cleanup", async () => {
+    const name = `adm-inc-cleanup-${crypto.randomUUID()}`;
+    const inc = await privateRoom(name).reserveRoomName();
+    const pass = await issueAdmissionPass(env, name, "private", { incarnation: inc });
+
+    // Host joins, quits in the lobby, and the room undergoes 5-minute cleanup
+    // while still inside its 30-minute idle lifetime.
+    const first = await open("race-room", name, pass);
+    first.hello("Host");
+    await first.wait((m) => m.type === "hello-ack");
+    await runInDurableObject(privateRoom(name), async (room) => {
+      room.state.players = [];
+      room.state.idleCleanupAt = Date.now() - IDLE_CLEANUP_MS;
+      await room.onAlarm();
+      expect(room.state.state).toBe("lobby");
+      expect(room.state.incarnation).toBe(inc);
+    });
+    first.close();
+
+    // The same invite link still admits a returning player until winddown.
+    const returning = await open("race-room", name, pass);
+    returning.hello("ReturningHost");
+    await returning.wait((m) => m.type === "hello-ack");
+    returning.close();
+  });
+
+  it("is backwards-safe for pre-deploy live rooms while rejecting legacy passes on new rooms", async () => {
+    // 1. Pre-deploy live room (no incarnation stored) still admits a pre-deploy
+    //    pass (no incarnation in payload).
+    const legacyName = `adm-inc-legacy-live-${crypto.randomUUID()}`;
+    await runInDurableObject(privateRoom(legacyName), async (room) => {
+      const legacyState = { ...room.freshState(legacyName) };
+      delete legacyState.incarnation;
+      room.state = legacyState;
+      await room.persist();
+    });
+    const legacyPass = await issueAdmissionPass(env, legacyName, "private");
+    const legacyGuest = await open("race-room", legacyName, legacyPass);
+    legacyGuest.hello("LegacyGuest");
+    await legacyGuest.wait((m) => m.type === "hello-ack");
+    legacyGuest.close();
+
+    // 2. Post-deploy reserved room (has incarnation) rejects a legacy pass with
+    //    no incarnation nonce.
+    const newName = `adm-inc-legacy-rejected-${crypto.randomUUID()}`;
+    const inc = await privateRoom(newName).reserveRoomName();
+    expect(inc).toEqual(expect.any(String));
+    const noncelessPass = await issueAdmissionPass(env, newName, "private");
+    await expectRefused(await open("race-room", newName, noncelessPass), newName, INVITE_EXPIRED_REASON);
+  });
+
+  it("strips a client-spoofed incarnation header before reaching the room", async () => {
+    const name = `adm-inc-spoof-${crypto.randomUUID()}`;
+    const inc = await privateRoom(name).reserveRoomName();
+    const otherIncPass = await issueAdmissionPass(env, name, "private", { incarnation: crypto.randomUUID() });
+
+    // Spoofing the header alongside a wrong-incarnation pass fails: the Worker
+    // overwrites the header with the pass's verified nonce.
+    await expectRefused(
+      await open("race-room", name, otherIncPass, { [ADMISSION_NONCE_HEADER]: inc }),
+      name,
+      INVITE_EXPIRED_REASON,
+    );
+    // Spoofing the header with no pass at all fails too.
+    await expectRefused(
+      await open("race-room", name, undefined, { [ADMISSION_NONCE_HEADER]: inc }),
+      name,
+      INVITE_INVALID_REASON,
+    );
+  });
+
+  it("closes lingering sockets across 24h expiry and re-reservation and re-checks incarnation at hello", async () => {
+    const name = `adm-inc-linger-${crypto.randomUUID()}`;
+    const inc1 = await privateRoom(name).reserveRoomName();
+    const pass1 = await issueAdmissionPass(env, name, "private", { incarnation: inc1 });
+
+    // Unseated socket opens in incarnation 1 and keeps lastActivityAt fresh
+    // past the 24h ROOM_MAX_AGE_MS ceiling.
+    const lingerer = await open("race-room", name, pass1);
+    await lingerer.wait((m) => m.type === "state");
+    await runInDurableObject(privateRoom(name), async (room) => {
+      room.state.createdAt = Date.now() - ROOM_MAX_AGE_MS - 1000;
+      room.state.lastActivityAt = Date.now();
+      await room.onAlarm();
+      expect(room.state.state).toBe(EXPIRED_ROOM_STATE);
+    });
+    await expectRefused(lingerer, name, "idle", { atHello: true });
+
+    // Even if storage was cleared while a socket lingered, reserveRoomName()
+    // closes it and handleHello() independently rejects a mismatched
+    // admissionIncarnation.
+    const inc2 = await privateRoom(name).reserveRoomName();
+    expect(inc2).not.toBe(inc1);
+    const pass2 = await issueAdmissionPass(env, name, "private", { incarnation: inc2 });
+    const lingerer2 = await open("race-room", name, pass2);
+    await lingerer2.wait((m) => m.type === "state");
+    await runInDurableObject(privateRoom(name), async (room) => {
+      await room.ctx.storage.delete("state");
+    });
+
+    const inc3 = await privateRoom(name).reserveRoomName();
+    expect(inc3).not.toBe(inc2);
+    for (let i = 0; i < 100 && !lingerer2.closed; i++) await tick(5);
+    expect(lingerer2.closed).toBe(true);
+
+    // Direct defense-in-depth check: a socket carrying inc2's admission state
+    // cannot seat itself in inc3 through handleHello().
+    await runInDurableObject(privateRoom(name), async (room) => {
+      const sent = [];
+      let closed = null;
+      const staleConn = {
+        id: `sock-stale-${crypto.randomUUID()}`,
+        state: { hasAdmissionPass: true, admissionIncarnation: inc2, userId: null, username: null },
+        send(s) { sent.push(JSON.parse(s)); },
+        setState(s) { this.state = s; },
+        close(code, reason) { closed = { code, reason }; },
+      };
+      await room.handleHello(staleConn, {
+        type: "hello", playerId: crypto.randomUUID(), handle: "StaleSocket", deviceId: crypto.randomUUID(),
+      });
+      expect(sent).toEqual([{ type: ROOM_EXPIRED_TYPE, reason: INVITE_EXPIRED_REASON, roomId: name }]);
+      expect(closed).toEqual({ code: 1000, reason: "admission refused" });
+      expect(room.state.players).toEqual([]);
+    });
+
+    // Stranger with inc3's pass joins normally.
+    const pass3 = await issueAdmissionPass(env, name, "private", { incarnation: inc3 });
+    const stranger = await open("race-room", name, pass3);
+    stranger.hello("Stranger");
+    await stranger.wait((m) => m.type === "hello-ack");
+    stranger.close();
+  });
+
+  it("keeps Quick Match passes nonceless so room reuse never wedges a difficulty lane", async () => {
+    const res = await SELF.fetch("https://admission.test/api/matchmake/join", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ difficulty: "hard", device_id: `dev-qm-${crypto.randomUUID()}` }),
+    });
+    expect(res.status).toBe(200);
+    const { roomId, admissionPass } = await res.json();
+
+    // Opening and closing without hello leaves no incarnation binding that
+    // could reject a subsequent matchmade player.
+    const ghost = await open("public-race-room", roomId, admissionPass);
+    await ghost.wait((m) => m.type === "state");
+    ghost.close();
+    await tick(30);
+
+    const res2 = await SELF.fetch("https://admission.test/api/matchmake/join", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ difficulty: "hard", device_id: `dev-qm-${crypto.randomUUID()}` }),
+    });
+    expect(res2.status).toBe(200);
+    const { roomId: roomId2, admissionPass: pass2 } = await res2.json();
+    expect(roomId2).toBe(roomId);
+
+    const player = await open("public-race-room", roomId2, pass2);
+    player.hello("QuickRacer");
+    await player.wait((m) => m.type === "hello-ack");
+    expect((await storedState(publicRoom(roomId2))).incarnation).toBeNull();
+    player.close();
+  });
+
+  describe("full HTTP route end-to-end incarnation binding", () => {
+    afterEach(() => { vi.restoreAllMocks(); });
+
+    it("POST /api/rooms mints incarnation-bound passes: pass 1 is rejected after winddown and reuse", async () => {
+      const rolls = [0.23, 0.59, 0.81];
+      let i = 0;
+      vi.spyOn(Math, "random").mockImplementation(() => rolls[i++ % rolls.length]);
+
+      const create = (ip) => worker.fetch(
+        new Request("https://admission.test/api/rooms", {
+          method: "POST",
+          headers: { "cf-connecting-ip": ip },
+        }),
+        env,
+        {},
+      );
+
+      const res1 = await create("198.51.100.11");
+      expect(res1.status).toBe(200);
+      const { roomId: roomId1, admissionPass: pass1 } = await res1.json();
+
+      // Wind down the unjoined room on its short fuse.
+      await runInDurableObject(privateRoom(roomId1), async (room) => {
+        if (!room.state) await room.onStart();
+        room.state.lastActivityAt = Date.now() - UNJOINED_ROOM_IDLE_MS - 1000;
+        await room.onAlarm();
+        expect(room.state.state).toBe(EXPIRED_ROOM_STATE);
+      });
+
+      // Reset pinned rolls so the second creation draws the exact same room name.
+      i = 0;
+      const res2 = await create("198.51.100.12");
+      expect(res2.status).toBe(200);
+      const { roomId: roomId2, admissionPass: pass2 } = await res2.json();
+      expect(roomId2).toBe(roomId1);
+      expect(pass2).not.toBe(pass1);
+
+      // Stranger joins incarnation 2 with pass2; pass1 (still within 10m TTL)
+      // is rejected and never seats or observes the room.
+      const stranger = await open("race-room", roomId2, pass2);
+      stranger.hello("Stranger");
+      await stranger.wait((m) => m.type === "hello-ack");
+
+      await expectRefused(await open("race-room", roomId2, pass1), roomId2, INVITE_EXPIRED_REASON);
+      stranger.close();
+    });
   });
 });

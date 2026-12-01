@@ -25,10 +25,11 @@ export const ROOM_ID_ATTEMPTS = 8;
 /**
  * Draw a room id nobody is using and reserve it, retrying on collision.
  *
- * Returns the reserved id, or null if every attempt was taken or errored. Null
- * has to become a visible failure at the route: handing back the last drawn
- * name would be handing back somebody else's live lobby, which is the bug this
- * exists to prevent.
+ * Returns `{ roomId, incarnation }` — the reserved id and its per-incarnation
+ * admission nonce — or null if every attempt was taken or errored. Null has to
+ * become a visible failure at the route: handing back the last drawn name would
+ * be handing back somebody else's live lobby, which is the bug this exists to
+ * prevent.
  *
  * `reserveRoomName()` is what makes an attempt atomic rather than advisory —
  * see its comment in server/room.js. A throwing attempt counts as taken: the
@@ -38,7 +39,8 @@ export async function allocateRoomId(env, { generate = generateRoomId, onError }
   for (let i = 0; i < ROOM_ID_ATTEMPTS; i++) {
     const roomId = generate();
     try {
-      if (await env.RaceRoom.get(env.RaceRoom.idFromName(roomId)).reserveRoomName()) return roomId;
+      const incarnation = await env.RaceRoom.get(env.RaceRoom.idFromName(roomId)).reserveRoomName();
+      if (incarnation) return { roomId, incarnation };
     } catch (e) {
       onError?.(e, roomId);
     }

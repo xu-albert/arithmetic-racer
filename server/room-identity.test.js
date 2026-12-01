@@ -52,7 +52,7 @@ async function withRoom(name, fn) {
 }
 
 async function join(room, conns, { secret, handle, deviceId, userId = null }) {
-  const conn = makeConn({ userId });
+  const conn = makeConn({ userId, admissionIncarnation: room.state.incarnation ?? null });
   conns.push(conn);
   await room.handleHello(conn, { type: "hello", playerId: secret, handle, deviceId });
   return conn;
@@ -382,6 +382,8 @@ describe("RaceRoom — broadcast hygiene", () => {
     await withRoom("wire-hygiene-" + crypto.randomUUID(), async (room, { conns, wire }) => {
       // finishRace writes race_results; the DB round-trip is covered elsewhere.
       room.persistRaceResults = async () => {};
+      const incarnation = `inc-${crypto.randomUUID()}`;
+      room.state.incarnation = incarnation;
 
       const aliceSecret = crypto.randomUUID();
       const bobSecret = crypto.randomUUID();
@@ -418,6 +420,9 @@ describe("RaceRoom — broadcast hygiene", () => {
         // Seat bookkeeping naming the owning socket is server-only too — it
         // rides ...rest in publicPlayer unless explicitly stripped.
         expect(raw).not.toMatch(/"connId"/);
+        // Per-incarnation admission nonce is server-only — stripped in publicState.
+        expect(raw).not.toMatch(/"incarnation"/);
+        expect(raw).not.toContain(incarnation);
         expect(raw).not.toContain(aliceSecret);
         expect(raw).not.toContain(bobSecret);
         expect(raw).not.toMatch(/dev-alice|dev-bob|user-alice/);

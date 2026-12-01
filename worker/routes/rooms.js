@@ -12,12 +12,13 @@ export async function handleCreateRoom(request, env) {
       headers: { "retry-after": String(RATE_LIMIT_WINDOW_S) },
     });
   }
-  const roomId = await allocateRoomId(env, {
+  const allocated = await allocateRoomId(env, {
     onError: (e, id) => logError(KINDS.ROOM_CLAIM_FAILED, e, { roomId: id }),
   });
-  if (roomId == null) return Response.json({ error: "no room name available" }, { status: 503 });
+  if (allocated == null) return Response.json({ error: "no room name available" }, { status: 503 });
+  const { roomId, incarnation } = allocated;
   try {
-    const admissionPass = await issueAdmissionPass(env, roomId, "private");
+    const admissionPass = await issueAdmissionPass(env, roomId, "private", { incarnation });
     return Response.json({ roomId, admissionPass });
   } catch (e) {
     logError(KINDS.ROOM_CLAIM_FAILED, e, { roomId, phase: "admission_pass" });

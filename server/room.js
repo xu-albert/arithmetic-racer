@@ -17,7 +17,7 @@ import {
   needsCaptchaTrigger, newCaptchaSeed, captchaProblems, captchaWireProblems, captchaDeadline,
 } from './captcha.js';
 import { createSocketLimiter } from './socket-limit.js';
-import { ADMISSION_HEADER } from './admission-pass.js';
+import { ADMISSION_HEADER, ADMISSION_NONCE_HEADER, passMatchesIncarnation } from './admission-pass.js';
 
 // Mirrors public/src/runner.js values. The default race length is not here —
 // it is `raceLength` in freshState() below, which the leaderboards filter on.
@@ -213,6 +213,12 @@ export function freshState(id) {
     // carried across idle re-mints and the expiry tombstone while still
     // within RESULT_OUTBOX_TTL_MS. Server-only — publicState() strips it.
     pendingResults: [],
+    // Per-incarnation admission nonce: minted by reserveRoomName() for private
+    // rooms and signed into admission passes so a pass for a wound-down or
+    // unjoined room cannot seat its holder in a stranger's newly created room
+    // that reused the same name. Null for public and pre-deploy rooms.
+    // Server-only — publicState() strips it.
+    incarnation: null,
   };
 }
 
@@ -401,16 +407,21 @@ export class RaceRoom extends Server {
   }
 
   /**
-   * Every request the Worker lets through carries its pass's verdict: 'fresh',
-   * 'stale', or 'none'. Only a fresh pass may be what creates or revives a
-   * room, and onStart, which super.fetch runs first, does exactly that for a
-   * name with no state or a tombstone past its TTL — so anything else is
-   * refused here unless the room is alive. A stale pass joins a live room
-   * however old it is; no pass at all gets in only as a possible seat holder
-   * (handleHello admits a seat's racerId without a pass, and nothing else), so
-   * never into a room with no human seat, whose lifetime it would only
-   * extend. Anything but an explicit 'fresh' takes these checks, so a request
-   * that bypassed the Worker cannot create a room either.
+   * Every request the Worker lets through carries its pass's verdict ('fresh',
+   * 'stale', or 'none') and verified incarnation nonce (if any). Only a fresh
+   * nonceless pass may create or revive a room, and onStart — which super.fetch
+   * runs first — does exactly that for a name with no state or a tombstone past
+   * its TTL; a pass carrying an incarnation nonce belongs to a specific
+   * reservation and never revives a tombstone or creates an unreserved room.
+   * Once a room has live state, any pass presented must match the room's active
+   * incarnation: a pass minted for an earlier wound-down or unjoined room under
+   * the same reused name is refused here before publicState or lastActivityAt
+   * are touched. A matching stale pass joins a live room however old it is; no
+   * pass at all gets in only as a possible seat holder (handleHello admits a
+   * seat's racerId without a pass, and nothing else), so never into a room with
+   * no human seat, whose lifetime it would only extend. Anything but an
+   * explicit 'fresh' or 'stale' takes the no-pass path, so a request that
+   * bypassed the Worker cannot create a room either.
    *
    * A refusal answers before partyserver initializes, so it cannot read
    * this.name: an instance an alarm woke has no ctx.id.name, and the getter's
@@ -418,16 +429,39 @@ export class RaceRoom extends Server {
    */
   async fetch(request) {
     const verdict = request.headers.get(ADMISSION_HEADER);
-    if (verdict !== 'fresh') {
-      const stored = await this.ctx.storage.get('state');
-      const refuse = async (reason) =>
-        refuseAdmission(request, this.ctx.id.name ?? await this.ctx.storage.get('__ps_name'), reason);
-      if (stored == null || stored.state === EXPIRED_ROOM_STATE) {
+    const passNonce = request.headers.get(ADMISSION_NONCE_HEADER) ?? null;
+    const stored = await this.ctx.storage.get('state');
+    const refuse = async (reason) =>
+      refuseAdmission(request, this.ctx.id.name ?? await this.ctx.storage.get('__ps_name'), reason);
+
+    if (stored == null || stored.state === EXPIRED_ROOM_STATE) {
+      if (verdict !== 'fresh') {
         return refuse(INVITE_EXPIRED_REASON);
       }
-      if (verdict !== 'stale' && !stored.players.some((p) => !p.isBot)) {
-        return refuse(INVITE_INVALID_REASON);
+      // A pass carrying an incarnation nonce belongs to a specific reservation:
+      // it can never revive a tombstone (whose incarnation is gone), nor create
+      // a room whose reservation does not exist in storage.
+      if (passNonce != null) {
+        return refuse(INVITE_EXPIRED_REASON);
       }
+      return super.fetch(request);
+    }
+
+    const hasValidPass = (verdict === 'fresh' || verdict === 'stale')
+      && passMatchesIncarnation(stored.incarnation, passNonce);
+    if (hasValidPass) {
+      return super.fetch(request);
+    }
+
+    // Validly signed pass for this room name and mode, but for a different
+    // incarnation: refuse immediately so it never peeks at the live room's
+    // state or extends its idle clock.
+    if (verdict === 'fresh' || verdict === 'stale') {
+      return refuse(INVITE_EXPIRED_REASON);
+    }
+
+    if (!stored.players.some((p) => !p.isBot)) {
+      return refuse(INVITE_INVALID_REASON);
     }
     return super.fetch(request);
   }
@@ -500,11 +534,17 @@ export class RaceRoom extends Server {
     const userId = ctx?.request?.headers?.get('x-arithmetic-user-id') ?? null;
     // The same trust: what a signed-in seat is named (see accountHandle()).
     const username = userId ? ctx?.request?.headers?.get(USERNAME_HEADER) ?? null : null;
-    // Whether this socket carried a pass signed for this room, of any age —
-    // the Worker's verdict, stamped like the user id. Only a new seat needs one.
+    // Whether this socket carried a pass signed for this room and incarnation,
+    // of any age — the Worker's verdict, stamped like the user id. Only a new
+    // seat needs one.
     const admission = ctx?.request?.headers?.get(ADMISSION_HEADER);
-    const hasAdmissionPass = admission === 'fresh' || admission === 'stale';
-    connection.setState({ ...(connection.state ?? {}), userId, username, hasAdmissionPass });
+    const passNonce = ctx?.request?.headers?.get(ADMISSION_NONCE_HEADER) ?? null;
+    const hasAdmissionPass = (admission === 'fresh' || admission === 'stale')
+      && passMatchesIncarnation(this.state.incarnation, passNonce);
+    const admissionIncarnation = hasAdmissionPass ? (this.state.incarnation ?? null) : null;
+    connection.setState({
+      ...(connection.state ?? {}), userId, username, hasAdmissionPass, admissionIncarnation,
+    });
 
     // Don't add player yet — wait for `hello`.
     connection.send(JSON.stringify({ type: 'state', state: this.publicState(), youAre: null }));
@@ -673,6 +713,7 @@ export class RaceRoom extends Server {
     // Idle cleanup.
     if (this.state.idleCleanupAt != null && this.state.idleCleanupAt <= now && this.state.players.length === 0) {
       const idleSince = this.state.lastActivityAt;
+      const incarnation = this.state.incarnation ?? null;
       // Rows still owed to D1 outlive the room that ran the race: carry the
       // queue across the reset and revisit cleanup once the retry window has
       // closed, rather than deleting storage out from under them.
@@ -685,8 +726,11 @@ export class RaceRoom extends Server {
       if (this.expiresWhenIdle()) {
         // The room is reborn empty, not active: keep measuring the winddown
         // from the last real activity, or this reset would silently hand it a
-        // fresh 30 minutes every time it emptied out.
+        // fresh 30 minutes every time it emptied out. Keep its incarnation too:
+        // the room has not wound down, so its invite link stays valid until it
+        // does.
         this.state.lastActivityAt = idleSince ?? now;
+        this.state.incarnation = incarnation;
         await this.persist();
         await this.scheduleNextAlarm();
         return;
@@ -700,15 +744,22 @@ export class RaceRoom extends Server {
         return;
       }
       await this.ctx.storage.delete('state');
+      for (const c of this.getConnections()) closeQuietly(c, 'room expired');
       // Don't broadcast; nobody's listening.
       return;
     }
 
     // Hard ceiling: 24h — held off, like idle cleanup, while rows are owed.
-    if (now - this.state.createdAt > ROOM_MAX_AGE_MS && this.state.players.length === 0
+    if (this.state.state !== EXPIRED_ROOM_STATE
+      && now - this.state.createdAt > ROOM_MAX_AGE_MS && this.state.players.length === 0
       && owedResults(this.state, now).length === 0) {
+      if (this.expiresWhenIdle()) {
+        await this.expireRoom(now);
+        return;
+      }
       await this.ctx.storage.delete('state');
       this.state = this.freshState(this.name);
+      for (const c of this.getConnections()) closeQuietly(c, 'room expired');
       return;
     }
 
@@ -789,6 +840,11 @@ export class RaceRoom extends Server {
     // open page survives a deploy or a dropped socket — but a new seat does.
     if (!connection.state?.hasAdmissionPass) {
       connection.send(expiredMessage(this.name, INVITE_INVALID_REASON));
+      closeQuietly(connection, 'admission refused');
+      return;
+    }
+    if (!passMatchesIncarnation(this.state.incarnation, connection.state?.admissionIncarnation)) {
+      connection.send(expiredMessage(this.name, INVITE_EXPIRED_REASON));
       closeQuietly(connection, 'admission refused');
       return;
     }
@@ -1649,11 +1705,15 @@ export class RaceRoom extends Server {
     // Strip server-only Player fields (attempts/streak counters, identity), the
     // captcha table (seeds, answers, held result rows), the result outbox
     // (row payloads carry deviceId/userId), the unjoined flag (a lifecycle
-    // detail no client acts on) and the public room's pending lobby release
-    // (router bookkeeping; only PublicRaceRoom carries it) before broadcasting.
-    // `serverNow` is the room's clock at send, for a client reading race time
-    // off `raceStartedAt` (remote-runner.js).
-    const { captchaChallenges, unjoined, pendingResults, pendingLobbyRelease, ...rest } = this.state;
+    // detail no client acts on), the admission incarnation nonce (server-only),
+    // and the public room's pending lobby release (router bookkeeping; only
+    // PublicRaceRoom carries it) before broadcasting. `serverNow` is the room's
+    // clock at send, for a client reading race time off `raceStartedAt`
+    // (remote-runner.js).
+    const {
+      captchaChallenges, unjoined, pendingResults, pendingLobbyRelease, incarnation,
+      ...rest
+    } = this.state;
     return { ...rest, players: this.state.players.map(publicPlayer), serverNow: Date.now() };
   }
 
@@ -1726,6 +1786,7 @@ export class RaceRoom extends Server {
       state: EXPIRED_ROOM_STATE,
       expiredAt: now,
       lastActivityAt: null,
+      incarnation: null,
       pendingResults: owed,
     };
     await this.persist();
@@ -1738,12 +1799,13 @@ export class RaceRoom extends Server {
   }
 
   /**
-   * RPC, called by `POST /api/rooms` to take this name for a new room. True if
-   * the name was free and is now this room's; false if a live room already
-   * owns it, which is the route's signal to draw again — room ids are three
-   * words from a ~13k-combination list, so a draw really can land on a room
-   * somebody else is sitting in, and returning it would hand the caller a
-   * lobby they did not create.
+   * RPC, called by `POST /api/rooms` to take this name for a new room. Returns
+   * the freshly minted per-incarnation admission nonce if the name was free and
+   * is now this room's; null if a live room already owns it, which is the
+   * route's signal to draw again — room ids are three words from a
+   * ~13k-combination list, so a draw really can land on a room somebody else is
+   * sitting in, and returning it would hand the caller a lobby they did not
+   * create.
    *
    * The read-then-write *is* the reservation. A Durable Object is
    * single-threaded per name and its input gate stays shut across these
@@ -1770,8 +1832,9 @@ export class RaceRoom extends Server {
    */
   async reserveRoomName() {
     const stored = await this.ctx.storage.get('state');
-    if (stored != null && stored.state !== EXPIRED_ROOM_STATE) return false;
-    const fresh = { ...this.freshState(this.name), unjoined: true };
+    if (stored != null && stored.state !== EXPIRED_ROOM_STATE) return null;
+    const incarnation = crypto.randomUUID();
+    const fresh = { ...this.freshState(this.name), unjoined: true, incarnation };
     // A tombstone may still owe result rows to D1; the room taking over the
     // name inherits the queue (the alarm armed below retries it) rather than
     // the writes dying with the old room.
@@ -1781,14 +1844,14 @@ export class RaceRoom extends Server {
     // name for an alarm wake whose ctx.id carries none. Without it the fuse
     // armed below throws on this.name in expireRoom() and never frees the name.
     await this.ctx.storage.put({ state: fresh, __ps_name: this.name });
-    // If this instance was already running on the tombstone, swap it out too;
-    // onStart will not run again to do it.
-    if (this.state == null || this.state.state === EXPIRED_ROOM_STATE) {
-      this.state = fresh;
-      this.persistedActivityAt = fresh.lastActivityAt;
-    }
+    // Swap the in-memory copy too (storage proved no live room existed): an
+    // instance that was already running on the tombstone or a 24h-deleted stub
+    // will not run onStart() again to pick up the new state or incarnation.
+    this.state = fresh;
+    this.persistedActivityAt = fresh.lastActivityAt;
+    for (const c of this.getConnections()) closeQuietly(c, 'room expired');
     await this.scheduleNextAlarm();
-    return true;
+    return incarnation;
   }
 
   extraAlarmDeadlines() {

@@ -11,9 +11,10 @@ export const EXPIRED_ROOM_STATE = 'expired';
 export const ROOM_EXPIRED_TYPE = 'room-expired';
 
 /**
- * `reason` on a ROOM_EXPIRED_TYPE message refusing a socket to a room that is
- * gone, which only a fresh pass may create or revive (RaceRoom.fetch in
- * server/room.js). An expired pass still opens a room that is alive.
+ * `reason` on a ROOM_EXPIRED_TYPE message refusing a socket whose pass is
+ * bound to a different incarnation than the live room, or to a room that is
+ * gone without a fresh nonceless pass (RaceRoom.fetch and handleHello in
+ * server/room.js). A matching expired pass still opens a live room.
  */
 export const INVITE_EXPIRED_REASON = 'invite';
 
