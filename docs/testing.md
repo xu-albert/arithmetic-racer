@@ -73,7 +73,7 @@ lint: a stray test file in the wrong directory silently joins the wrong runner (
 
 | Directory | Runner | What's covered |
 | --- | --- | --- |
-| `public/src/*.test.js` | `node --test` | Client logic: `runner.js`/`remote-runner.js` (race loop), `game.js` (problem generation, difficulty), `bot.js`/`bot-timeline.js`, `handles.js`, `header.js` (brand home link and `navigate-home` dispatch), `profile.js`, `levels.js` (skill and experience bands), `screen-nav.js` (screen switching, Profile return-screen tracking, and header home navigation), `room-config-rules.js`, `room-expiry.js`/`room-expiry-view.js` (the expired-screen state and DOM transition), `ui.js` (race screen, over a DOM stub), `lobby.js` (the race-handoff gate, the Quick Match refusal and the private room-full exit, over stubbed PartySocket + DOM), `room-client.js` (the back/forward-cache close and reconnect, and which handle `hello` offers and keeps), `rankings.js`, `seeded-rng.js`, `username-validator-client.js`, `recent-finishes.js`, `leaderboard.js`, `leaderboard-period.js`, `bug-report-context.js`, `auto-start.js`, `captcha-session.js`, `auth.js` (the location-based Google return URL and the error-code copy map), `identity.js` (the localStorage identity keys and their get-or-create semantics), `solo-result.js` (what a solo race reports — nothing for a quit), `catch-up.test.js` (`remote-runner.js`'s reconnect outbox and drain pause), and the one local patch to the vendored partysocket (`partysocket-flush-order.test.js`) |
+| `public/src/*.test.js` | `node --test` | Client logic: `runner.js`/`remote-runner.js` (race loop), `game.js` (problem generation, difficulty), `bot.js`/`bot-timeline.js`, `handles.js`, `header.js` (brand home link and `navigate-home` dispatch), `profile.js`, `levels.js` (skill and experience bands), `screen-nav.js` (screen switching, Profile return-screen tracking, and header home navigation), `room-config-rules.js`, `room-expiry.js`/`room-expiry-view.js` (the expired-screen state and DOM transition), `keypad.js` (touch 4×3 numeric keypad state transitions, pointer/long-press/click handling, soft-keyboard suppression, and hardware-keyboard passthrough, over a DOM stub), `ui.js` (race screen and touch numeric keypad integration, over a DOM stub), `captcha-ui.js` (verification banner with touch numeric keypad, over a DOM stub), `lobby.js` (the race-handoff gate, the Quick Match refusal and the private room-full exit, over stubbed PartySocket + DOM), `room-client.js` (the back/forward-cache close and reconnect, and which handle `hello` offers and keeps), `rankings.js`, `seeded-rng.js`, `username-validator-client.js`, `recent-finishes.js`, `leaderboard.js`, `leaderboard-period.js`, `bug-report-context.js`, `auto-start.js`, `captcha-session.js`, `auth.js` (the location-based Google return URL and the error-code copy map), `identity.js` (the localStorage identity keys and their get-or-create semantics), `solo-result.js` (what a solo race reports — nothing for a quit), `catch-up.test.js` (`remote-runner.js`'s reconnect outbox and drain pause), and the one local patch to the vendored partysocket (`partysocket-flush-order.test.js`) |
 | `server/*.test.js` (vitest) | `vitest` | Room DO behavior: `room-identity.test.js`, `public-room.test.js`, `room-config.test.js`, `room-handles.test.js`, `room-winddown.test.js`, `room-allocation.test.js`, `room-captcha.test.js`, `room-captcha-e2e.test.js`, `room-race-deadline.test.js`, `room-answer-persistence.test.js`, `room-catchup.test.js`, `room-result-outbox.test.js`, `room-lifecycle.test.js`, `private-room-ten-players.test.js`, `lobby-router.test.js`, `room-lobby-release.test.js`, `socket-limit.test.js`, `guest-access.test.js` (every mode playable with no session, over real HTTP/WS), `room-account-handle.test.js` (a signed-in seat races under its username), `room-ranking.test.js` (the room's podium order matches the client's); room admission: `admission-pass.test.js` (signing, fresh vs stale, incarnation nonces), `admission-controls.test.js` (what a room admits with, without, or across an incarnation-bound pass, and the per-IP ceilings on `POST /api/rooms` and `/parties/*`) |
 | `server/room-stats.test.js`, `server/captcha.test.js` | `node --test` | Pure PPM/points math and the captcha helpers (trigger rate, seeded problem set, wire projection), no DO — explicitly carved out of vitest |
 | `worker/*.test.js` | `vitest` | Worker-level helpers with D1/binding dependencies: `auth.test.js` (better-auth Google sign-up and account linking, and what a password reset verifies and detaches, driven through the real handler), `claim.test.js` (`runClaim` in `auth.js`), `email.test.js`, `log-throttle.test.js`, `logger.test.js`, `plausibility.test.js`, `race-result-store.test.js`, `race-score.test.js`, `rate-limit.test.js`, `user-agent.test.js`, `username-validator.test.js`, `version.test.js` |
@@ -186,10 +186,11 @@ browser: the two named `*-e2e.test.js` (`worker/routes/matchmake-e2e.test.js`,
 `server/room-captcha-e2e.test.js`) and `server/private-room-ten-players.test.js`, which holds
 ten concurrent sockets through a whole private race (§7).
 
-All *browser* coverage is manual (§6) — the DOM-level exceptions are the race screen and the
-lobby's race-handoff gate and Quick Match refusal, which `public/src/ui.test.js`,
-`public/src/lobby-handoff.test.js` and `public/src/lobby-refusal.test.js` drive over DOM
-stubs under `node --test` (§2). The manual runs go against:
+All *browser* coverage is manual (§6) — the DOM-level exceptions are the race screen, touch
+numeric keypad, verification banner, and the lobby's race-handoff gate and Quick Match
+refusal, which `public/src/ui.test.js`, `public/src/keypad.test.js`,
+`public/src/captcha-ui.test.js`, `public/src/lobby-handoff.test.js` and
+`public/src/lobby-refusal.test.js` drive over DOM stubs under `node --test` (§2). The manual runs go against:
 - **Browsers**: any two modern Chromium/Firefox/Safari windows, or one regular + one
   incognito window of the same browser (distinct `localStorage` is what matters — see §6's
   note on `racerId` isolation).
@@ -344,7 +345,7 @@ npx wrangler d1 execute arithmetic-racer --local --command="SELECT id, user_id, 
 
 A standard ten-problem room race finished faster than `CAPTCHA_TRIGGER_MS_PER_PROBLEM` (500 ms/problem — see `worker/plausibility.js` for the evidence; other race lengths are never challenged) is held: the server sends that one client a `captcha` message with 3 fresh problems (no answers on the wire) and 12s to answer all three. Pass → the row inserts through `assessPlausibility` as usual (clean when ≥200 ms/problem; still `suspect = 1` / `impossibly_fast` when under the 200 ms/problem passive floor, in which case `captcha-result` includes `counts: false, reason: "impossibly_fast"` so the banner does not promise the race counts); wrong answer, the deadline, or a newer challenge replacing it → the row records with `suspect = 1` / `captcha_failed` | `captcha_timeout` | `captcha_superseded` and is excluded from leaderboards and the lobby strip. Never a ban.
 
-The challenge belongs to the racer, not the race: it opens the moment *that* racer finishes (so the clock does not start while they wait on a straggler), only their own answers, their own deadline, or their own next challenge settle it, and the banner is a room-lifetime overlay that survives the results screen and a page reload. Automated coverage: `server/captcha.test.js`, `server/room-captcha.test.js`, `public/src/captcha-session.test.js`, `worker/routes/captcha-exclusion.test.js`, and `server/room-captcha-e2e.test.js` — the last drives the whole flow over a real WebSocket (`POST /api/rooms` → the partyserver upgrade → the same wire messages the browser sends) and reads the outcome back from D1 and `/api/recent-finishes`, so it also covers the seams the direct-handler suites stub out: partyserver routing and the real `getConnections()` iterator behind `sendToSeat`. It is the automated form of the manual checks below.
+The challenge belongs to the racer, not the race: it opens the moment *that* racer finishes (so the clock does not start while they wait on a straggler), only their own answers, their own deadline, or their own next challenge settle it, and the banner is a room-lifetime overlay that survives the results screen and a page reload. Automated coverage: `server/captcha.test.js`, `server/room-captcha.test.js`, `public/src/captcha-session.test.js`, `public/src/captcha-ui.test.js`, `worker/routes/captcha-exclusion.test.js`, and `server/room-captcha-e2e.test.js` — the last drives the whole flow over a real WebSocket (`POST /api/rooms` → the partyserver upgrade → the same wire messages the browser sends) and reads the outcome back from D1 and `/api/recent-finishes`, so it also covers the seams the direct-handler suites stub out: partyserver routing and the real `getConnections()` iterator behind `sendToSeat`. It is the automated form of the manual checks below.
 
 Triggering one by hand is easiest with the WS probe above, answering all 10 problems within 2–5 seconds of `race-start` (paste the answers from the `race-start` sequence — you are simulating a bot, after all):
 
@@ -484,19 +485,23 @@ geometry at all — no element height, no overflow, no scroll position. Ten-lane
 layout is therefore **unverified**, and the steps below are the check to run, not
 a record of one that passed.
 
-Run `npx wrangler dev`, create a private room, and fill it to ten seats. Only one
-layout breakpoint exists in `style-a.css` (`max-width: 540px`), so one viewport
-either side of it covers the stylesheet. `.lane` is a fixed 48px tall inside a
-`.track` that sets no `overflow`, so ten lanes are ~590px of track before the HUD,
-problem queue and input: the race screen is expected to run past the fold at both
-widths, with the page itself providing the scroll.
+Run `npx wrangler dev`, create a private room, and fill it to ten seats. On the race
+screen, `style-a.css` switches layout at `max-width: 640px` (with tighter vertical sizing
+at `max-width: 640px` and `max-height: 740px`, plus the custom 4×3 numeric keypad under
+`@media (pointer: coarse)`). Above 640px, `.lane` is 48px tall with an 8rem handle gutter
+inside a `.track` that sets no `overflow`, so ten lanes (~590px of track before the HUD,
+problem queue, and input) run past the fold with the page itself providing the scroll. At
+≤640px, `body:has(#race:not(.hidden))` locks the race screen to `100dvh` (`overflow: hidden`)
+and switches `#race .lane` to 28px tall (24px at `max-height: 740px`) with a 5.4rem handle
+gutter inside a vertically scrolling `#track` (`overflow-y: auto`), keeping the header, HUD,
+problem card, answer input, and touch keypad inside the viewport.
 
 | # | Scenario | Expected |
 |---|---|---|
-| T1 | Desktop 1280×800, racing with ten lanes | All ten lanes render and every one is reachable by page scroll; `.track` neither scrolls nor clips a lane |
-| T2 | Mobile 390×844 (below the 540px breakpoint), same race | Same ten lanes with the narrower 6.5rem handle gutter; a longest allowed handle ellipsizes before its car, no car starts under a handle, and no horizontal scrollbar |
-| T3 | Either width, after the race ends | All ten `#podium` rows are reachable by page scroll, in finish order, with the local racer's row marked `(you)` |
-| T4 | Resize across 540px mid-race | Lane gutter and car start position switch together between 8rem and 6.5rem; no lane reflow, car overlap, or lost lane at the boundary |
+| T1 | Desktop 1280×800 (> 640px), racing with ten lanes | All ten lanes render at 48px tall with the 8rem handle gutter and every one is reachable by page scroll; `.track` neither scrolls nor clips a lane |
+| T2 | Mobile 390×844 (≤ 640px portrait, coarse pointer), same race | Race screen stays inside `100dvh` with no outer page scroll; `#track` scrolls vertically through all ten 28px lanes (24px on short phones ≤ 740px tall) with the 5.4rem handle gutter; a longest allowed handle ellipsizes before its car, no car starts under a handle, the compact header fits without clipping, and the pinned 4×3 keypad stays usable with no horizontal scrollbar |
+| T3 | Either width, after the race ends | `#race` hides (releasing the mobile `100dvh` lock) and all ten `#podium` rows are reachable by page scroll, in finish order, with the local racer's row marked `(you)` |
+| T4 | Resize across 640px mid-race | Race layout switches cleanly between desktop (`8rem` gutter, 48px lanes, page scroll) and mobile portrait (`5.4rem` gutter, 28px lanes, internally scrolling `#track`); lane gutter, car start position, and problem-queue row alignment update together with no lane reflow, car overlap, or lost lane at the boundary |
 
 Other performance checks:
 
