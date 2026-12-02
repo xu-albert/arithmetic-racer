@@ -17,9 +17,15 @@
 //                                        on first-username-set when deviceId is in
 //                                        the body).
 //
-// Required env vars (declared in wrangler.jsonc / .dev.vars):
+// Required / optional env vars (declared in wrangler.jsonc / .dev.vars):
 //   GOOGLE_CLIENT_ID         — Google OAuth client id
 //   GOOGLE_CLIENT_SECRET     — Google OAuth client secret
+//   APPLE_CLIENT_ID          — optional Sign in with Apple Services ID / client id
+//   APPLE_CLIENT_SECRET      — optional Sign in with Apple client secret JWT
+//                              (enables web OAuth and refresh-token revocation
+//                              on account deletion)
+//   APPLE_APP_BUNDLE_ID      — optional iOS bundle id for native idToken
+//                              audience verification (e.g. "com.arithmeticracer.app")
 //   RESEND_API_KEY           — Resend API key (optional — email no-ops without it)
 //   EMAIL_FROM               — optional sender override (defaults to
 //                              "Arithmetic Racer <noreply@arithmeticracer.com>")
@@ -74,18 +80,26 @@
 
 import { betterAuth } from "better-auth";
 import { APIError, createAuthMiddleware } from "better-auth/api";
+import { bearer } from "better-auth/plugins";
 import { sendResetEmail, sendWelcomeEmail } from "./email.js";
 import { validateUsernameSync } from "./username-validator.js";
-import { logError, KINDS } from "./logger.js";
+import { logError, logWarn, KINDS } from "./logger.js";
 import { MAX_DEVICE_ID_LENGTH } from "./race-result-store.js";
 
-// The error codes a refused Google sign-in reaches the client with. The
+// The error codes a refused OAuth sign-in reaches the client with. The
 // client's mapAuthError (public/src/auth.js) turns each into the explanation.
 const LINK_REFUSED = "ACCOUNT_LINK_REQUIRES_VERIFIED_EMAIL";
 const SIGNUP_REFUSED = "OAUTH_EMAIL_NOT_VERIFIED";
 
 const PROD_ORIGIN = "https://arithmeticracer.com";
 const PROD_WORKERS_DEV_ORIGIN = "https://arithmetic-racer.albertwxu.workers.dev";
+const APPLE_ORIGIN = "https://appleid.apple.com";
+const APPLE_REVOKE_URL = "https://appleid.apple.com/auth/revoke";
+const APPLE_REVOKE_TIMEOUT_MS = 5_000;
+
+function trimmedEnv(value) {
+  return typeof value === "string" ? value.trim() : "";
+}
 
 function isLocalhostUrl(value) {
   try {
@@ -96,7 +110,7 @@ function isLocalhostUrl(value) {
   }
 }
 
-function buildTrustedOrigins(baseURL) {
+function buildTrustedOrigins(baseURL, { includeAppleOrigin = false } = {}) {
   const origins = new Set();
   if (typeof baseURL === "string" && baseURL) {
     try {
@@ -117,6 +131,11 @@ function buildTrustedOrigins(baseURL) {
     origins.add("http://127.0.0.1");
     origins.add("http://127.0.0.1:*");
   }
+  // Sign in with Apple web OAuth delivers its callback via cross-site form_post
+  // from appleid.apple.com; only trust that origin when Apple web OAuth is configured.
+  if (includeAppleOrigin) {
+    origins.add(APPLE_ORIGIN);
+  }
   return [...origins];
 }
 
@@ -130,6 +149,9 @@ function sameAuthEnv(a, b) {
     && a.BETTER_AUTH_URL === b.BETTER_AUTH_URL
     && a.GOOGLE_CLIENT_ID === b.GOOGLE_CLIENT_ID
     && a.GOOGLE_CLIENT_SECRET === b.GOOGLE_CLIENT_SECRET
+    && a.APPLE_CLIENT_ID === b.APPLE_CLIENT_ID
+    && a.APPLE_CLIENT_SECRET === b.APPLE_CLIENT_SECRET
+    && a.APPLE_APP_BUNDLE_ID === b.APPLE_APP_BUNDLE_ID
     && a.RESEND_API_KEY === b.RESEND_API_KEY
     && a.EMAIL_FROM === b.EMAIL_FROM
   );
@@ -142,6 +164,9 @@ function snapshotAuthEnv(env) {
     BETTER_AUTH_URL: env.BETTER_AUTH_URL,
     GOOGLE_CLIENT_ID: env.GOOGLE_CLIENT_ID,
     GOOGLE_CLIENT_SECRET: env.GOOGLE_CLIENT_SECRET,
+    APPLE_CLIENT_ID: env.APPLE_CLIENT_ID,
+    APPLE_CLIENT_SECRET: env.APPLE_CLIENT_SECRET,
+    APPLE_APP_BUNDLE_ID: env.APPLE_APP_BUNDLE_ID,
     RESEND_API_KEY: env.RESEND_API_KEY,
     EMAIL_FROM: env.EMAIL_FROM,
   };
@@ -193,6 +218,28 @@ export function getAuth(env) {
     throw new APIError("FORBIDDEN", { message, code });
   }
 
+  const appleClientId = trimmedEnv(env.APPLE_CLIENT_ID);
+  const appleClientSecret = trimmedEnv(env.APPLE_CLIENT_SECRET);
+  const appleAppBundleId = trimmedEnv(env.APPLE_APP_BUNDLE_ID);
+  const hasAppleWeb = Boolean(appleClientId && appleClientSecret);
+  const hasApple = Boolean(appleClientId && (appleClientSecret || appleAppBundleId));
+
+  const socialProviders = {
+    google: {
+      clientId: env.GOOGLE_CLIENT_ID,
+      clientSecret: env.GOOGLE_CLIENT_SECRET,
+    },
+    ...(hasApple
+      ? {
+          apple: {
+            clientId: appleClientId,
+            ...(appleClientSecret ? { clientSecret: appleClientSecret } : {}),
+            ...(appleAppBundleId ? { appBundleIdentifier: appleAppBundleId } : {}),
+          },
+        }
+      : {}),
+  };
+
   return betterAuth({
     // The kysely-adapter auto-detects a Cloudflare D1 binding (objects with
     // `batch`, `exec`, and `prepare`) and uses its built-in D1SqliteDialect.
@@ -205,7 +252,13 @@ export function getAuth(env) {
     // never log a cold-start "Base URL could not be determined" warning.
     baseURL: env.BETTER_AUTH_URL,
 
-    trustedOrigins: buildTrustedOrigins(env.BETTER_AUTH_URL),
+    trustedOrigins: buildTrustedOrigins(env.BETTER_AUTH_URL, { includeAppleOrigin: hasAppleWeb }),
+
+    // Enables Authorization: Bearer <token> alongside cookies for native mobile
+    // HTTP and WebSocket upgrades, while emitting `set-auth-token` on sign-in
+    // and sign-up responses. Cookie-authenticated browser requests keep strict
+    // Origin / trustedOrigins CSRF checks unchanged.
+    plugins: [bearer()],
 
     emailAndPassword: {
       enabled: true,
@@ -239,12 +292,7 @@ export function getAuth(env) {
       revokeSessionsOnPasswordReset: true,
     },
 
-    socialProviders: {
-      google: {
-        clientId: env.GOOGLE_CLIENT_ID,
-        clientSecret: env.GOOGLE_CLIENT_SECRET,
-      },
-    },
+    socialProviders,
 
     user: {
       additionalFields: {
@@ -255,6 +303,17 @@ export function getAuth(env) {
           type: "string",
           required: false,
           unique: true,
+        },
+      },
+      // Self-service account deletion (POST /api/auth/delete-user) for App
+      // Store Guideline 5.1.1(v) and Google Play account-deletion compliance.
+      // Works for both cookie-authenticated web sessions and Bearer-authenticated
+      // mobile sessions.
+      deleteUser: {
+        enabled: true,
+        beforeDelete: async (user) => {
+          await revokeAppleTokensForUser(env, user.id);
+          await cleanupUserReferences(env, user.id);
         },
       },
     },
@@ -392,6 +451,92 @@ async function linksIntoUnverifiedUser(env, account) {
     .bind(account.userId)
     .first();
   return !target?.verified;
+}
+
+/**
+ * Best-effort revocation of stored Sign in with Apple refresh tokens before
+ * the user's `account` rows are deleted (App Store Guideline 5.1.1(v)).
+ *
+ * Never blocks account deletion: when Apple credentials are absent (dev/test
+ * or deploys without Sign in with Apple) or Apple's revoke endpoint errors, we
+ * log and let deletion proceed.
+ */
+async function revokeAppleTokensForUser(env, userId) {
+  const { results } = await env.DB
+    .prepare(
+      `SELECT "refreshToken" FROM account
+        WHERE "userId" = ? AND "providerId" = 'apple' AND "refreshToken" IS NOT NULL`,
+    )
+    .bind(userId)
+    .all();
+
+  const tokens = (results ?? [])
+    .map((row) => row.refreshToken)
+    .filter((token) => typeof token === "string" && token.length > 0);
+  if (tokens.length === 0) return;
+
+  const clientId = trimmedEnv(env.APPLE_CLIENT_ID);
+  const clientSecret = trimmedEnv(env.APPLE_CLIENT_SECRET);
+  if (!clientId || !clientSecret) {
+    logWarn(KINDS.APPLE_REVOKE_SKIPPED, new Error("Apple credentials not configured"), {
+      userId,
+      tokenCount: tokens.length,
+    });
+    return;
+  }
+
+  for (const token of tokens) {
+    try {
+      const body = new URLSearchParams({
+        client_id: clientId,
+        client_secret: clientSecret,
+        token,
+        token_type_hint: "refresh_token",
+      });
+      const res = await fetch(APPLE_REVOKE_URL, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: body.toString(),
+        signal: AbortSignal.timeout(APPLE_REVOKE_TIMEOUT_MS),
+      });
+      try {
+        if (!res.ok) {
+          logError(KINDS.APPLE_REVOKE_FAILED, new Error(`Apple revoke returned ${res.status}`), {
+            userId,
+            status: res.status,
+          });
+        }
+      } finally {
+        await res.body?.cancel().catch(() => {});
+      }
+    } catch (err) {
+      logError(KINDS.APPLE_REVOKE_FAILED, err, { userId });
+    }
+  }
+}
+
+/**
+ * Explicitly unlink/purge user-scoped rows outside Better Auth's core tables
+ * before `"user"` is deleted.
+ *
+ * `race_results`, `contact_messages`, and `history_claims` declare
+ * `REFERENCES "user"(id) ON DELETE SET NULL`, preserving anonymous aggregate
+ * history, contact/deletion triage records, and claim audit logs with the
+ * account id stripped (matching public/privacy.html). Running the UPDATEs
+ * explicitly in one D1 batch guarantees zero orphaned `user_id` values even if
+ * a connection runs with `PRAGMA foreign_keys = OFF`, and avoids FK errors on
+ * the subsequent `"user"` delete.
+ *
+ * Outstanding verification rows carrying `value = userId` (e.g. password-reset
+ * tokens) have no FK and are purged in the same batch.
+ */
+async function cleanupUserReferences(env, userId) {
+  await env.DB.batch([
+    env.DB.prepare(`UPDATE race_results SET user_id = NULL WHERE user_id = ?`).bind(userId),
+    env.DB.prepare(`UPDATE contact_messages SET user_id = NULL WHERE user_id = ?`).bind(userId),
+    env.DB.prepare(`UPDATE history_claims SET user_id = NULL WHERE user_id = ?`).bind(userId),
+    env.DB.prepare(`DELETE FROM verification WHERE value = ?`).bind(userId),
+  ]);
 }
 
 /**

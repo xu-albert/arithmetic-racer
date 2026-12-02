@@ -30,6 +30,8 @@ export const KINDS = {
   LEADERBOARD_RATE_LIMITED: "leaderboard_rate_limited",
   RATE_LIMIT_UNAVAILABLE: "rate_limit_unavailable",
   RACE_RESULT_RATE_LIMITED: "race_result_rate_limited",
+  APPLE_REVOKE_FAILED: "apple_revoke_failed",
+  APPLE_REVOKE_SKIPPED: "apple_revoke_skipped",
 };
 
 /**

@@ -1,6 +1,7 @@
 // Session helper. Reads the current user_id (and username) from the session
-// cookie via better-auth, with a test override so unit tests can inject a user
-// without going through a real signup/sign-in dance.
+// (cookie or `Authorization: Bearer` token) via better-auth, with a test
+// override so unit tests can inject a user without going through a real
+// signup/sign-in dance.
 //
 // Route handlers import readUserId from here; the Worker entry imports
 // readSessionUser so a room upgrade reads id and username in one session

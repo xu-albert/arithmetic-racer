@@ -802,7 +802,7 @@ export class RaceRoom extends Server {
       // here), while a room whose host departed for good hands it to whoever
       // came back. Runs after departed clears so the two order themselves.
       this.ensureLiveCreator();
-      // Refresh identity from this connection (cookie may have changed).
+      // Refresh identity from this connection (session may have changed).
       if (isValidDeviceId(msg.deviceId)) existing.deviceId = msg.deviceId;
       existing.userId = currentConnState.userId ?? null;
       // The handle follows the identity just refreshed: a seat that signed in

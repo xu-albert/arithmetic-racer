@@ -31,7 +31,7 @@ See [`docs/testing.md`](./docs/testing.md) for the full manual test plan — Qui
 - Cloudflare Workers (server entry `server/server.js`)
 - Durable Objects via PartyServer for race rooms (`server/room.js`)
 - D1 (SQLite) for users and race results
-- better-auth for email/password and Google OAuth
+- better-auth for email/password, Google OAuth, and optional Sign in with Apple (cookie and bearer sessions)
 - Resend for transactional email (configured via `RESEND_API_KEY` and optional `EMAIL_FROM`, defaulting to `Arithmetic Racer <noreply@arithmeticracer.com>`)
 - Vanilla HTML / CSS / JS frontend, no framework
 

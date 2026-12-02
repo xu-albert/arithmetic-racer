@@ -117,8 +117,9 @@ export default {
     }
 
     // Stamp the resolved user_id on race-room upgrades so the DO can
-    // attribute race-result rows. Cookie-bound auth = unspoofable; we
-    // unconditionally overwrite/delete any client-supplied header value.
+    // attribute race-result rows. Session-bound auth (cookie or Bearer token)
+    // = unspoofable; we unconditionally overwrite/delete any client-supplied
+    // header value.
     //
     // partyserver tolerates duplicate slashes, so /parties//race-room/<name>
     // routes to the same room DO as the canonical path. Matching the raw
