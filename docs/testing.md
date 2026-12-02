@@ -76,7 +76,7 @@ lint: a stray test file in the wrong directory silently joins the wrong runner (
 | `public/src/*.test.js` | `node --test` | Client logic: `runner.js`/`remote-runner.js` (race loop), `game.js` (problem generation, difficulty), `bot.js`/`bot-timeline.js`, `handles.js`, `header.js` (brand home link and `navigate-home` dispatch), `profile.js`, `levels.js` (skill and experience bands), `screen-nav.js` (screen switching, Profile return-screen tracking, and header home navigation), `room-config-rules.js`, `room-expiry.js`/`room-expiry-view.js` (the expired-screen state and DOM transition), `ui.js` (race screen, over a DOM stub), `lobby.js` (the race-handoff gate, the Quick Match refusal and the private room-full exit, over stubbed PartySocket + DOM), `room-client.js` (the back/forward-cache close and reconnect, and which handle `hello` offers and keeps), `rankings.js`, `seeded-rng.js`, `username-validator-client.js`, `recent-finishes.js`, `leaderboard.js`, `leaderboard-period.js`, `bug-report-context.js`, `auto-start.js`, `captcha-session.js`, `auth.js` (the location-based Google return URL and the error-code copy map), `identity.js` (the localStorage identity keys and their get-or-create semantics), `solo-result.js` (what a solo race reports — nothing for a quit), `catch-up.test.js` (`remote-runner.js`'s reconnect outbox and drain pause), and the one local patch to the vendored partysocket (`partysocket-flush-order.test.js`) |
 | `server/*.test.js` (vitest) | `vitest` | Room DO behavior: `room-identity.test.js`, `public-room.test.js`, `room-config.test.js`, `room-handles.test.js`, `room-winddown.test.js`, `room-allocation.test.js`, `room-captcha.test.js`, `room-captcha-e2e.test.js`, `room-race-deadline.test.js`, `room-answer-persistence.test.js`, `room-catchup.test.js`, `room-result-outbox.test.js`, `room-lifecycle.test.js`, `private-room-ten-players.test.js`, `lobby-router.test.js`, `room-lobby-release.test.js`, `socket-limit.test.js`, `guest-access.test.js` (every mode playable with no session, over real HTTP/WS), `room-account-handle.test.js` (a signed-in seat races under its username), `room-ranking.test.js` (the room's podium order matches the client's); room admission: `admission-pass.test.js` (signing, fresh vs stale, incarnation nonces), `admission-controls.test.js` (what a room admits with, without, or across an incarnation-bound pass, and the per-IP ceilings on `POST /api/rooms` and `/parties/*`) |
 | `server/room-stats.test.js`, `server/captcha.test.js` | `node --test` | Pure PPM/points math and the captcha helpers (trigger rate, seeded problem set, wire projection), no DO — explicitly carved out of vitest |
-| `worker/*.test.js` | `vitest` | Worker-level helpers with D1/binding dependencies: `auth.test.js` (better-auth Google sign-up and account linking, and what a password reset verifies and detaches, driven through the real handler), `claim.test.js` (`runClaim` in `auth.js`), `email.test.js`, `log-throttle.test.js`, `logger.test.js`, `plausibility.test.js`, `race-result-store.test.js`, `race-score.test.js`, `rate-limit.test.js`, `user-agent.test.js`, `username-validator.test.js`, `version.test.js` |
+| `worker/*.test.js` | `vitest` | Worker-level helpers with D1/binding dependencies: `auth.test.js` (better-auth Google sign-up and account linking, and what a password reset verifies and detaches, driven through the real handler), `claim.test.js` (`runClaim` in `auth.js`), `email.test.js`, `log-throttle.test.js`, `logger.test.js`, `mobile-auth.test.js` (bearer token HTTP and room WebSocket auth, web cookie CSRF preservation, self-service account deletion with D1 cleanup and Apple token revocation, and conditional Sign in with Apple provider configuration), `plausibility.test.js`, `race-result-store.test.js`, `race-score.test.js`, `rate-limit.test.js`, `user-agent.test.js`, `username-validator.test.js`, `version.test.js` |
 | `worker/routes/*.test.js` | `vitest` | Route handlers: `admin.test.js`, `contact.test.js`, `leaderboard.test.js`, `matchmake.test.js` + `matchmake-e2e.test.js`, `me.test.js`, `race-result.test.js`, `recent-finishes.test.js`, `captcha-exclusion.test.js` |
 | `migrations/*.test.js` | `node --test` | `migrations.test.js` (schema left behind by replaying all files into in-memory SQLite), `points-backfill.test.js` (data-rewrite migration) |
 | `scripts/*.test.mjs` | `node --test` | `check-schema-drift.test.mjs`, `sql-constraints.test.mjs` — the drift checker's own logic |
@@ -119,7 +119,10 @@ real bindings:
   delivery path") has never fired in production, so there is nothing live to contract-test
   against — the D1 row plus `worker/routes/admin.test.js` is the real integration surface.
   better-auth's Google OAuth and password-reset flows are driven end to end by
-  `worker/auth.test.js`, with only Google's token endpoint and the Resend send endpoint stubbed.
+  `worker/auth.test.js`, and its bearer token auth (HTTP routes and room WebSocket upgrades),
+  self-service account deletion, and conditional Sign in with Apple configuration by
+  `worker/mobile-auth.test.js`, with only Google's token endpoint, Apple's revoke endpoint,
+  and the Resend send endpoint stubbed.
 - **What's mocked:** no binding; only outbound `fetch` to the third parties above, so no
   test reaches a real backend. `vi.useFakeTimers()` /
   `vi.advanceTimersByTime()` stand in for wall-clock time in `room-winddown.test.js` and
@@ -525,13 +528,18 @@ not performance near the cap. These remain gaps (§11).
   results; `worker/rate-limit.js` throttles request volume — both have dedicated test files
   (`worker/plausibility.test.js`, `worker/rate-limit.test.js`), including the fail-open
   regression (§4 #7).
-- **Auth**: better-auth handles email/password and Google OAuth (`worker/auth.js`,
-  `worker/session.js`). `worker/auth.test.js` covers Google sign-in (an unverified Google
-  email cannot create a user), account linking (never into an unverified user) and password
-  reset (verifies the email, detaches OAuth identities an unverified user carried, ends every
-  session) (§4 #26); the rest of the auth flow is exercised only incidentally via
-  `worker/routes/me.test.js`, and the signup claim hook that `worker/claim.test.js` drives
-  through the real sign-up endpoint (§4 #24) — flagged as a gap (§11).
+- **Auth**: better-auth handles email/password, Google OAuth, and optional Sign in with Apple,
+  with both cookie and `Authorization: Bearer` sessions and self-service account deletion
+  (`POST /api/auth/delete-user`) (`worker/auth.js`, `worker/session.js`). `worker/auth.test.js`
+  covers Google sign-in (an unverified Google email cannot create a user), account linking (never
+  into an unverified user) and password reset (verifies the email, detaches OAuth identities an
+  unverified user carried, ends every session) (§4 #26); `worker/mobile-auth.test.js` covers
+  bearer token auth across HTTP and room WebSocket upgrades (preserving web cookie CSRF/Origin
+  checks), self-service account deletion (D1 reference unlinking/purge and best-effort Apple
+  refresh-token revocation), and conditional Sign in with Apple configuration; the rest of the
+  auth flow is exercised only incidentally via `worker/routes/me.test.js`, and the signup claim
+  hook that `worker/claim.test.js` drives through the real sign-up endpoint (§4 #24) — flagged
+  as a gap (§11).
 - **Secrets**: no secrets are committed; `CLOUDFLARE_API_TOKEN`/`CLOUDFLARE_ACCOUNT_ID` live
   in GitHub Actions repo secrets and are required (not optional) by `schema-drift.yml`'s
   "Require Cloudflare credentials" step — a missing secret fails loud rather than
@@ -613,7 +621,7 @@ Risk-ordered; effort is rough (S = under an hour, M = a session, L = multi-sessi
 | P1 | Quick Match bot-backfill disclosure copy (§4 #4) has no automated assertion. | The copy could regress to "undisclosed" again with no test catching it. | S — a `public/src/*.test.js` assertion on the disclosure string being present in the relevant template/module. |
 | P2 | No WebSocket message-shape contract test. | A field rename/removal in `hello`/`youAre`/`state` breaks the client with no test signal until manual §6 catches it. | M — a small schema/shape assertion layered onto existing `server/*.test.js` DO tests. |
 | P2 | No multi-room load test or latency benchmark; the ten-player private-room test (§7) covers one room's behavior. | Unknown behavior under realistic concurrent-room load; a single-room capability regression does not establish service capacity. | M — synthetic multi-room, multi-socket vitest scenario, or a scripted load probe against `wrangler dev`. |
-| P2 | Auth-flow coverage stops at Google sign-in, account linking and password reset (`worker/auth.test.js`); email/password sign-up validation and session expiry have only incidental route coverage. | An auth regression in those paths could ship without any test failing. | M — extend `worker/auth.test.js` over those paths. |
+| P2 | Auth-flow coverage covers Google sign-in, account linking and password reset (`worker/auth.test.js`) plus bearer sessions, self-service account deletion and optional Sign in with Apple (`worker/mobile-auth.test.js`), but email/password sign-up validation and session expiry have only incidental route coverage. | An auth regression in those paths could ship without any test failing. | M — extend `worker/auth.test.js` over those paths. |
 | P3 | No standing accessibility audit (axe-core/Lighthouse CI) beyond the two widgets called out in §9. | Contrast/keyboard-nav/ARIA regressions elsewhere in the app (lobby, race screen, results) go uncaught. | M — add axe-core as a dev dependency and a scripted check against key screens, gated manual for now via §6-style checklist as an interim step. |
 | P3 | No automated timing assertion (§7); the ten-player test bounds message counts only. | Animation jank or slow delivery can escape the functional and message-count checks. | M — add frame-timing and delivery-latency measurements. |
 
