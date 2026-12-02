@@ -398,9 +398,8 @@ export class RaceRoom extends Server {
 
   /**
    * Hook: true for room types that wind down after PRIVATE_ROOM_IDLE_MS of
-   * silence. PublicRaceRoom overrides this to false — quickmatch rooms are
-   * single-shot and already reclaimed by the auto-start / idle-cleanup path,
-   * and an "expired" screen has no meaning for a room nobody holds a link to.
+   * silence. PublicRaceRoom overrides this to false and relies on auto-start,
+   * empty-room idle cleanup, and post-finish cleanup instead.
    */
   expiresWhenIdle() {
     return true;
@@ -1802,6 +1801,14 @@ export class RaceRoom extends Server {
     for (const c of this.getConnections()) closeQuietly(c, 'room expired');
   }
 
+  /**
+   * Reclaim a non-winddown (public) room's storage and close any remaining
+   * sockets. If D1 outbox rows are still owed, keep an EXPIRED_ROOM_STATE stub
+   * (with expiredAt so cold wakes preserve pendingResults and RaceRoom.fetch
+   * refuses stale/passless reconnects) until idleCleanupAt retires it;
+   * otherwise delete both state and the alarm so no stray alarm can cold-wake
+   * and re-mint storage. Sockets close after reset so onClose writes nothing.
+   */
   async reclaimRoom(now = Date.now()) {
     const owed = owedResults(this.state, now);
     this.state = this.freshState(this.name);

@@ -1,13 +1,17 @@
-// The wire contract for a wound-down private room, shared by the Durable
-// Object that writes it (server/room.js) and the lobby client that reacts to
-// it (public/src/lobby.js). Keeping the literal in one place is the point:
-// a client that misses this message sits on a socket into a room that no
-// longer exists, which is the failure mode the expired screen replaces.
+// The wire contract for an expired or reclaimed room, shared by the Durable
+// Objects that write it (server/room.js, server/public-room.js) and the lobby
+// client that reacts to it (public/src/lobby.js). Keeping the literal in one
+// place is the point: a client that misses this message sits on a socket into
+// a room that no longer exists, which is the failure mode the expired screen
+// replaces.
 
 /** `state.state` of a room whose storage has been replaced by a tombstone. */
 export const EXPIRED_ROOM_STATE = 'expired';
 
-/** Message type pushed at winddown, and to anyone who connects afterwards. */
+/**
+ * Message type pushed at private winddown, Quick Match post-finish eviction,
+ * and to refused reconnects.
+ */
 export const ROOM_EXPIRED_TYPE = 'room-expired';
 
 /**
