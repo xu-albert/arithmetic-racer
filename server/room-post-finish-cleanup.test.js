@@ -511,12 +511,14 @@ describe("PublicRaceRoom — post-finish cleanup", () => {
         room.state.postFinishCleanupAt = Date.now() - 1;
         await room.onAlarm();
         expect(room.state.state).toBe(EXPIRED_ROOM_STATE);
+        expect(room.state.pendingLobbyRelease?.attempts).toBe(2);
+        expect(await room.ctx.storage.getAlarm()).toBe(room.state.pendingLobbyRelease.nextAttemptAt);
 
         const joiner = makeConn("joiner");
         await room.onConnect(joiner, {});
         expect(joiner.closed).not.toBeNull();
         expect(joiner.lastOf(ROOM_EXPIRED_TYPE)).toBeTruthy();
-        expect(room.state.pendingLobbyRelease?.attempts).toBe(1);
+        expect(room.state.pendingLobbyRelease?.attempts).toBe(3);
         expect(room.state.state).toBe(EXPIRED_ROOM_STATE);
         expect(room.state.pendingResults).toHaveLength(1);
       } finally {
@@ -530,6 +532,130 @@ describe("PublicRaceRoom — post-finish cleanup", () => {
     }, { stubRelease: false });
 
     expect((await routerStub.pick("medium")).roomId).not.toBe(roomId);
+  });
+
+  it("preserves pendingLobbyRelease across empty-room idle-cleanup outbox stubs so alarm retries self-heal", async () => {
+    const routerStub = env.LobbyRouter.get(env.LobbyRouter.idFromName("medium"));
+    const { roomId } = await routerStub.pick("medium");
+
+    const a = makeConn("a");
+    await withRoom(env.PublicRaceRoom, roomId, [a], async (room, { settled }) => {
+      await join(room, a, "Alice", { difficulty: "medium" });
+      const restoreD1 = breakD1(room);
+      const realEnv = room.env;
+      const brokenRouter = {
+        idFromName: (n) => realEnv.LobbyRouter.idFromName(n),
+        get: () => ({ release: async () => { throw new Error("router down (test)"); } }),
+      };
+      room.env = new Proxy(realEnv, { get: (target, key) => (key === "LobbyRouter" ? brokenRouter : target[key]) });
+      try {
+        await startAndFinishPublicRace(room, [a], settled);
+        await room.removePlayer(room.playerFor(a).id);
+        room.state.idleCleanupAt = Date.now() - 1;
+        await room.onAlarm();
+        expect(room.state.state).toBe(EXPIRED_ROOM_STATE);
+        expect(room.state.pendingResults).toHaveLength(1);
+        expect(room.state.pendingLobbyRelease?.attempts).toBe(1);
+      } finally {
+        room.env = realEnv;
+        restoreD1();
+      }
+
+      room.state.pendingLobbyRelease.nextAttemptAt = Date.now() - 1;
+      await room.onAlarm();
+      expect(room.state.pendingLobbyRelease).toBeNull();
+    }, { stubRelease: false });
+
+    expect((await routerStub.pick("medium")).roomId).not.toBe(roomId);
+  });
+
+  it("does not resurrect deleted storage if reclaimRoom runs while releaseLobby RPC is in flight", async () => {
+    const a = makeConn("a");
+    await withPublicRoom([a], async (room, { settled }) => {
+      await join(room, a, "Alice", { difficulty: "medium" });
+      const restoreD1 = breakD1(room);
+      await startAndFinishPublicRace(room, [a], settled);
+      room.state.postFinishCleanupAt = Date.now() - 1;
+      await room.onAlarm();
+      restoreD1();
+
+      // Drain the outbox so the expired stub is ready to be deleted on idleCleanupAt.
+      room.state.pendingResults[0].nextAttemptAt = Date.now() - 1;
+      await room.onAlarm();
+      expect(room.state.state).toBe(EXPIRED_ROOM_STATE);
+      expect(room.state.pendingResults).toEqual([]);
+
+      let rejectRelease;
+      const releaseGate = new Promise((_resolve, reject) => { rejectRelease = reject; });
+      const realEnv = room.env;
+      const slowFailingRouter = {
+        idFromName: (n) => realEnv.LobbyRouter.idFromName(n),
+        get: () => ({ release: () => releaseGate }),
+      };
+      room.releaseLobby = Object.getPrototypeOf(room).releaseLobby.bind(room);
+      room.env = new Proxy(realEnv, { get: (target, key) => (key === "LobbyRouter" ? slowFailingRouter : target[key]) });
+      try {
+        const joiner = makeConn("joiner");
+        const connectPromise = room.onConnect(joiner, {});
+        await tick(5);
+
+        // Interleave idle-cleanup reclaimRoom while stub.release() is still in flight.
+        room.state.idleCleanupAt = Date.now() - 1;
+        await room.onAlarm();
+        expect(await room.ctx.storage.get("state")).toBeUndefined();
+        expect(await room.ctx.storage.getAlarm()).toBeNull();
+
+        rejectRelease(new Error("router down mid-reclaim (test)"));
+        await connectPromise;
+
+        expect(joiner.lastOf(ROOM_EXPIRED_TYPE)).toBeTruthy();
+        expect(joiner.closed).not.toBeNull();
+        expect(room.state.pendingLobbyRelease).toBeNull();
+        expect(await room.ctx.storage.get("state")).toBeUndefined();
+        expect(await room.ctx.storage.getAlarm()).toBeNull();
+      } finally {
+        room.env = realEnv;
+      }
+    });
+  });
+
+  it("does not resurrect deleted storage if reclaimRoom runs while handleHello releaseLobby RPC is in flight", async () => {
+    const a = makeConn("a");
+    await withPublicRoom([a], async (room, { settled }) => {
+      await join(room, a, "Alice", { difficulty: "medium" });
+      await startAndFinishPublicRace(room, [a], settled);
+
+      let rejectRelease;
+      const releaseGate = new Promise((_resolve, reject) => { rejectRelease = reject; });
+      const realEnv = room.env;
+      const slowFailingRouter = {
+        idFromName: (n) => realEnv.LobbyRouter.idFromName(n),
+        get: () => ({ release: () => releaseGate }),
+      };
+      room.releaseLobby = Object.getPrototypeOf(room).releaseLobby.bind(room);
+      room.env = new Proxy(realEnv, { get: (target, key) => (key === "LobbyRouter" ? slowFailingRouter : target[key]) });
+      try {
+        const newcomer = makeConn("newcomer");
+        const helloPromise = room.handleHello(newcomer, {
+          type: "hello", playerId: crypto.randomUUID(), handle: "Late", deviceId: "dev-Late", difficulty: "medium",
+        });
+        await tick(5);
+
+        // Interleave post-finish cleanup reclaimRoom while handleHello's releaseLobby RPC is in flight.
+        await room.reclaimRoom(Date.now());
+        expect(await room.ctx.storage.get("state")).toBeUndefined();
+        expect(await room.ctx.storage.getAlarm()).toBeNull();
+
+        rejectRelease(new Error("router down mid-hello (test)"));
+        await helloPromise;
+
+        expect(room.state.pendingLobbyRelease).toBeNull();
+        expect(await room.ctx.storage.get("state")).toBeUndefined();
+        expect(await room.ctx.storage.getAlarm()).toBeNull();
+      } finally {
+        room.env = realEnv;
+      }
+    });
   });
 
   it("disarms the alarm when public idle cleanup deletes state on the same tick drainRaceResults empties the outbox", async () => {

@@ -1811,12 +1811,14 @@ export class RaceRoom extends Server {
    */
   async reclaimRoom(now = Date.now()) {
     const owed = owedResults(this.state, now);
+    const pendingLobbyRelease = this.state.pendingLobbyRelease ?? null;
     this.state = this.freshState(this.name);
     if (owed.length > 0) {
       this.state.state = EXPIRED_ROOM_STATE;
       this.state.expiredAt = now;
       this.state.pendingResults = owed;
       this.state.idleCleanupAt = now + RESULT_OUTBOX_TTL_MS;
+      if (pendingLobbyRelease) this.state.pendingLobbyRelease = pendingLobbyRelease;
       await this.persist();
       await this.scheduleNextAlarm();
     } else {

@@ -62,6 +62,17 @@ export class PublicRaceRoom extends RaceRoom {
       if (this.state.difficulty) await this.releaseLobbyFromHello();
       if (this.state.state === EXPIRED_ROOM_STATE) {
         await super.onConnect(connection, ctx);
+      } else {
+        try {
+          connection.send(expiredMessage(this.name));
+        } catch {
+          /* already closed */
+        }
+        try {
+          connection.close(1000, 'room expired');
+        } catch {
+          /* already closed */
+        }
       }
       return;
     }
@@ -538,11 +549,13 @@ export class PublicRaceRoom extends RaceRoom {
    * fresh evidence the lane is in use.
    */
   async releaseLobby() {
+    const state = this.state;
     try {
-      const stub = this.env.LobbyRouter.get(this.env.LobbyRouter.idFromName(this.state.difficulty));
+      const stub = this.env.LobbyRouter.get(this.env.LobbyRouter.idFromName(state.difficulty));
       await stub.release(this.name);
     } catch (e) {
-      logError(KINDS.LOBBY_RELEASE_FAILED, e, { roomId: this.name, difficulty: this.state.difficulty });
+      logError(KINDS.LOBBY_RELEASE_FAILED, e, { roomId: this.name, difficulty: state.difficulty });
+      if (this.state !== state) return;
       const attempts = (this.state.pendingLobbyRelease?.attempts ?? 0) + 1;
       if (attempts >= LOBBY_RELEASE_MAX_ATTEMPTS) {
         logError(KINDS.LOBBY_RELEASE_FAILED, 'lobby release retries exhausted', {
@@ -563,6 +576,7 @@ export class PublicRaceRoom extends RaceRoom {
       await this.scheduleNextAlarm();
       return;
     }
+    if (this.state !== state) return;
     if (this.state.pendingLobbyRelease) {
       this.state.pendingLobbyRelease = null;
       await this.persist();
