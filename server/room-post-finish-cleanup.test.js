@@ -437,6 +437,101 @@ describe("PublicRaceRoom — post-finish cleanup", () => {
     expect(storedAfter.pendingResults).toHaveLength(1);
   });
 
+  it("releases a wedged LobbyRouter pointer when a matchmade player hits an expired public outbox stub", async () => {
+    const routerStub = env.LobbyRouter.get(env.LobbyRouter.idFromName("medium"));
+    const { roomId } = await routerStub.pick("medium");
+
+    const a = makeConn("a");
+    await withRoom(env.PublicRaceRoom, roomId, [a], async (room, { settled }) => {
+      await join(room, a, "Alice", { difficulty: "medium" });
+      const restoreD1 = breakD1(room);
+      const realEnv = room.env;
+      const brokenRouter = {
+        idFromName: (n) => realEnv.LobbyRouter.idFromName(n),
+        get: () => ({ release: async () => { throw new Error("router down (test)"); } }),
+      };
+      room.env = new Proxy(realEnv, { get: (target, key) => (key === "LobbyRouter" ? brokenRouter : target[key]) });
+      try {
+        await startAndFinishPublicRace(room, [a], settled);
+        expect(room.state.pendingResults).toHaveLength(1);
+
+        room.state.postFinishCleanupAt = Date.now() - 1;
+        await room.onAlarm();
+        expect(room.state.state).toBe(EXPIRED_ROOM_STATE);
+        expect(room.state.pendingResults).toHaveLength(1);
+      } finally {
+        room.env = realEnv;
+        restoreD1();
+      }
+    }, { stubRelease: false });
+
+    // Router is still pinned to the expired outbox stub before the next joiner arrives.
+    expect((await routerStub.pick("medium")).roomId).toBe(roomId);
+
+    const freshPass = await issueAdmissionPass(env, roomId, "public");
+    const res = await SELF.fetch(
+      `https://cleanup.test/parties/public-race-room/${roomId}?admission=${encodeURIComponent(freshPass)}`,
+      { headers: { Upgrade: "websocket" } },
+    );
+    expect(res.status).toBe(101);
+    const ws = res.webSocket;
+    const msgs = [];
+    let closed = false;
+    ws.addEventListener("message", (e) => { msgs.push(JSON.parse(e.data)); });
+    ws.addEventListener("close", () => { closed = true; });
+    ws.accept();
+    for (let i = 0; i < 100 && !closed; i++) await tick(10);
+    expect(closed).toBe(true);
+    expect(msgs).toEqual([{ type: ROOM_EXPIRED_TYPE, reason: "idle", roomId }]);
+
+    expect((await routerStub.pick("medium")).roomId).not.toBe(roomId);
+
+    const stub = env.PublicRaceRoom.get(env.PublicRaceRoom.idFromName(roomId));
+    const storedAfter = await runInDurableObject(stub, (_room, ctx) => ctx.storage.get("state"));
+    expect(storedAfter.state).toBe(EXPIRED_ROOM_STATE);
+    expect(storedAfter.pendingResults).toHaveLength(1);
+  });
+
+  it("retries a failed LobbyRouter release from an expired public outbox stub on alarm", async () => {
+    const routerStub = env.LobbyRouter.get(env.LobbyRouter.idFromName("medium"));
+    const { roomId } = await routerStub.pick("medium");
+
+    const a = makeConn("a");
+    await withRoom(env.PublicRaceRoom, roomId, [a], async (room, { settled }) => {
+      await join(room, a, "Alice", { difficulty: "medium" });
+      const restoreD1 = breakD1(room);
+      const realEnv = room.env;
+      const brokenRouter = {
+        idFromName: (n) => realEnv.LobbyRouter.idFromName(n),
+        get: () => ({ release: async () => { throw new Error("router down (test)"); } }),
+      };
+      room.env = new Proxy(realEnv, { get: (target, key) => (key === "LobbyRouter" ? brokenRouter : target[key]) });
+      try {
+        await startAndFinishPublicRace(room, [a], settled);
+        room.state.postFinishCleanupAt = Date.now() - 1;
+        await room.onAlarm();
+        expect(room.state.state).toBe(EXPIRED_ROOM_STATE);
+
+        const joiner = makeConn("joiner");
+        await room.onConnect(joiner, {});
+        expect(joiner.closed).not.toBeNull();
+        expect(joiner.lastOf(ROOM_EXPIRED_TYPE)).toBeTruthy();
+        expect(room.state.pendingLobbyRelease?.attempts).toBe(1);
+        expect(room.state.state).toBe(EXPIRED_ROOM_STATE);
+        expect(room.state.pendingResults).toHaveLength(1);
+      } finally {
+        room.env = realEnv;
+        restoreD1();
+      }
+
+      room.state.pendingLobbyRelease.nextAttemptAt = Date.now() - 1;
+      await room.onAlarm();
+      expect(room.state.pendingLobbyRelease).toBeNull();
+    }, { stubRelease: false });
+
+    expect((await routerStub.pick("medium")).roomId).not.toBe(roomId);
+  });
+
   it("disarms the alarm when public idle cleanup deletes state on the same tick drainRaceResults empties the outbox", async () => {
     const a = makeConn("a");
     await withPublicRoom([a], async (room, { settled }) => {

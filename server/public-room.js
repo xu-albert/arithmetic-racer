@@ -12,6 +12,7 @@ import {
   rankPlayers, publicPlayer, finalHumanRows, expiredMessage,
 } from './room.js';
 import { ADMISSION_PASS_TTL_MS } from './admission-pass.js';
+import { EXPIRED_ROOM_STATE } from '../public/src/room-expiry.js';
 import { MAX_PLAYERS, computeAutoStartDeadline } from '../public/src/auto-start.js';
 import { pickBotTiers } from '../public/src/bot.js';
 import { computeBotTimelines, scoreBotAt } from '../public/src/bot-timeline.js';
@@ -54,6 +55,17 @@ export class PublicRaceRoom extends RaceRoom {
       await this.persist();
       await this.scheduleNextAlarm();
     }
+  }
+
+  async onConnect(connection, ctx) {
+    if (this.state.state === EXPIRED_ROOM_STATE) {
+      if (this.state.difficulty) await this.releaseLobbyFromHello();
+      if (this.state.state === EXPIRED_ROOM_STATE) {
+        await super.onConnect(connection, ctx);
+      }
+      return;
+    }
+    await super.onConnect(connection, ctx);
   }
 
   /**
