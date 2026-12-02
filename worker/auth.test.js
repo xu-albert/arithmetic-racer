@@ -21,9 +21,10 @@ const GOOGLE_SUB = "google-sub-victim";
 const STRANGER_SUB = "google-sub-stranger";
 const GOOGLE_RETURN_URL = "/?auth=google";
 // Every password hash or check is a scrypt run of well over a second under
-// workerd, so a test that signs up, resets and signs in twice outlasts
+// workerd (and longer under parallel suite load alongside mobile-auth.test.js),
+// so a test that signs up, resets and signs in twice needs headroom above
 // vitest's 5s default.
-const PASSWORD_TEST_TIMEOUT_MS = 30_000;
+const PASSWORD_TEST_TIMEOUT_MS = 60_000;
 
 const authEnv = {
   ...env,

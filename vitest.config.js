@@ -32,6 +32,10 @@ export default defineConfig({
     // Every test file gets its own ephemeral D1, so the schema is applied per
     // file rather than once globally.
     setupFiles: ["./worker/test-setup.js"],
+    // Cap concurrent Miniflare/workerd instances so scrypt-heavy auth suites
+    // (worker/auth.test.js, worker/mobile-auth.test.js) do not starve sibling
+    // Durable Object tests past Vitest's 5s default timeout on high-core hosts.
+    maxWorkers: 4,
     // Worker / DO tests use vitest-pool-workers (real bindings via
     // `cloudflare:test`). Pure-logic test files using `node:test` are run
     // separately via `node --test` — see the test script in package.json.
