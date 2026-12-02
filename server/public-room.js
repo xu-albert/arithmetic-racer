@@ -7,7 +7,11 @@
 //   - Auto-start timer fires the race after a configurable countdown.
 //   - Remaining seats filled with bots; bot timelines are precomputed (no per-tick alarms).
 
-import { RaceRoom, freshState as baseFreshState, IDLE_CLEANUP_MS, COUNTDOWN_SECONDS, rankPlayers, publicPlayer, finalHumanRows } from './room.js';
+import {
+  RaceRoom, freshState as baseFreshState, IDLE_CLEANUP_MS, COUNTDOWN_SECONDS,
+  rankPlayers, publicPlayer, finalHumanRows, expiredMessage,
+} from './room.js';
+import { ADMISSION_PASS_TTL_MS } from './admission-pass.js';
 import { MAX_PLAYERS, computeAutoStartDeadline } from '../public/src/auto-start.js';
 import { pickBotTiers } from '../public/src/bot.js';
 import { computeBotTimelines, scoreBotAt } from '../public/src/bot-timeline.js';
@@ -26,6 +30,14 @@ import { logError, KINDS } from '../worker/logger.js';
 export const LOBBY_RELEASE_RETRY_MS = 10 * 1000;
 export const LOBBY_RELEASE_MAX_ATTEMPTS = 5;
 
+// How long a finished Quick Match stays alive for players viewing the results
+// screen before still-attached sockets are evicted and DO storage is reclaimed.
+// Matches ADMISSION_PASS_TTL_MS (10 min): every seated player's pass was
+// minted before the race began, so by the time storage is deleted their
+// nonceless pass is guaranteed stale and cannot re-mint a lobby on reload or
+// wake-from-sleep.
+export const POST_FINISH_CLEANUP_MS = ADMISSION_PASS_TTL_MS;
+
 export class PublicRaceRoom extends RaceRoom {
   static options = { hibernate: true };
 
@@ -33,12 +45,23 @@ export class PublicRaceRoom extends RaceRoom {
     return publicFreshState(id);
   }
 
+  async onStart() {
+    await super.onStart();
+    // A finished public room persisted before post-finish cleanup shipped has
+    // no deadline; arm one now so a waking room still reclaims its storage.
+    if (this.state.state === 'finished' && this.state.postFinishCleanupAt == null) {
+      this.state.postFinishCleanupAt = Date.now() + POST_FINISH_CLEANUP_MS;
+      await this.persist();
+      await this.scheduleNextAlarm();
+    }
+  }
+
   /**
    * Quickmatch rooms do not wind down on idleness. They are single-shot and
-   * unlinkable — nobody holds a URL to come back to — so the existing
-   * auto-start and idle-cleanup paths already reclaim them. The only expired
-   * screen a Quick Match shows is a refused socket, and that one offers "Find
-   * Another Match" (expiredScreen in public/src/room-expiry.js).
+   * unlinkable — nobody holds a URL to come back to — so auto-start, empty-room
+   * idle cleanup, and post-finish cleanup reclaim them instead. A refused or
+   * post-finish-evicted socket lands on the expired screen with "Find Another
+   * Match" (expiredScreen in public/src/room-expiry.js).
    */
   expiresWhenIdle() {
     return false;
@@ -305,8 +328,12 @@ export class PublicRaceRoom extends RaceRoom {
       if (!p.isBot && !p.dropped && p.finishMs == null) p.dnf = true;
     }
 
+    const now = Date.now();
     this.state.state = 'finished';
     this.state.graceDeadline = null;
+    // Quick Match is single-shot: bound how long finished room state can sit in
+    // storage even if idle sockets never disconnect (and players.length > 0).
+    this.state.postFinishCleanupAt = now + POST_FINISH_CLEANUP_MS;
     // Same pin as the base room: what this race actually was, taken before the
     // `finish` broadcast. Config is locked here, but queueRaceResults reads the
     // pin like every other writer rather than trusting live state.
@@ -331,7 +358,7 @@ export class PublicRaceRoom extends RaceRoom {
     // Queue this race's rows into the durable outbox now, while the full
     // roster is still present — the bots and departed seats are stripped
     // below, and their payloads are built from it.
-    this.queueRaceResults(Date.now());
+    this.queueRaceResults(now);
 
     // Strip bots from state.players so the human-count gates in onAlarm
     // (idle cleanup, 24h max-age) can actually fire once humans leave.
@@ -342,18 +369,19 @@ export class PublicRaceRoom extends RaceRoom {
     // with nobody behind it would hold this room's storage open just as well.
     this.state.players = this.state.players.filter((p) => !p.isBot && !p.departed);
 
+    // If no humans remain at finish time (rare: everyone DNF'd via disconnect),
+    // schedule empty-room cleanup now — earlier than POST_FINISH_CLEANUP_MS —
+    // before persistResults writes the post-strip state.
+    if (this.state.players.length === 0) {
+      this.state.idleCleanupAt = now + IDLE_CLEANUP_MS;
+    }
+
     // Settle the outbox off the broadcast path — a D1 outage must not block
     // the `finish` broadcast, and a failed write is retried from the alarm
     // rather than lost. Deliberately after the strip: the persist inside
     // captures the post-strip state, so a crash-replay never revives bots
     // that would hold this room's storage open.
     this.persistResults().catch((e) => logError(KINDS.RACE_RESULT_DB, e, { roomId: this.name, phase: 'persist_results' }));
-
-    // If no humans remain at finish time (rare: everyone DNF'd via disconnect),
-    // schedule cleanup now. The base cleanup gates only fire from onAlarm.
-    if (this.state.players.length === 0) {
-      this.state.idleCleanupAt = Date.now() + IDLE_CLEANUP_MS;
-    }
   }
 
   async persistResults() {
@@ -425,8 +453,48 @@ export class PublicRaceRoom extends RaceRoom {
     return true;
   }
 
+  /**
+   * When a finished Quick Match evicts idle sockets and reclaims storage, or
+   * null outside `'finished'`. Held back until any open captcha challenge
+   * settles so an active verification is never cut off or its held row dropped.
+   */
+  postFinishCleanupDeadline() {
+    if (this.state.state !== 'finished') return null;
+    if (!Number.isFinite(this.state.postFinishCleanupAt)) return null;
+    const captchaDeadlines = Object.values(this.state.captchaChallenges ?? {})
+      .map((ch) => ch.deadline)
+      .filter(Number.isFinite);
+    return captchaDeadlines.length > 0
+      ? Math.max(this.state.postFinishCleanupAt, ...captchaDeadlines)
+      : this.state.postFinishCleanupAt;
+  }
+
+  /**
+   * Reclaim a finished Quick Match once its results-viewing window closes,
+   * even when idle sockets stay attached. Returns true if teardown ran.
+   */
+  async cleanupAfterFinish(now) {
+    const deadline = this.postFinishCleanupDeadline();
+    if (deadline == null || deadline > now) return false;
+
+    // Best-effort router release before teardown in case the start-of-race
+    // release exhausted retries and nothing else unpinned the lane.
+    if (this.state.difficulty) await this.releaseLobby();
+    if (this.state.state !== 'finished') return false;
+
+    // Tell still-attached sockets before closing so PartySocket's expiry latch
+    // closes client-side instead of reconnecting in a loop.
+    this.broadcast(expiredMessage(this.name));
+    await this.reclaimRoom(now);
+    return true;
+  }
+
   extraAlarmDeadlines() {
-    return [this.state.autoStartDeadline, this.state.pendingLobbyRelease?.nextAttemptAt];
+    return [
+      this.state.autoStartDeadline,
+      this.state.pendingLobbyRelease?.nextAttemptAt,
+      this.postFinishCleanupDeadline(),
+    ];
   }
 
   /**
@@ -507,5 +575,8 @@ export function publicFreshState(id) {
     // A router release this room still owes, retried by the alarm; see
     // releaseLobby(). Server-only — publicState() strips it.
     pendingLobbyRelease: null,
+    // Deadline to evict still-attached sockets and reclaim DO storage after
+    // finishRace(). Server-only — publicState() strips it.
+    postFinishCleanupAt: null,
   };
 }

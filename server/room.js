@@ -398,9 +398,8 @@ export class RaceRoom extends Server {
 
   /**
    * Hook: true for room types that wind down after PRIVATE_ROOM_IDLE_MS of
-   * silence. PublicRaceRoom overrides this to false — quickmatch rooms are
-   * single-shot and already reclaimed by the auto-start / idle-cleanup path,
-   * and an "expired" screen has no meaning for a room nobody holds a link to.
+   * silence. PublicRaceRoom overrides this to false and relies on auto-start,
+   * empty-room idle cleanup, and post-finish cleanup instead.
    */
   expiresWhenIdle() {
     return true;
@@ -710,8 +709,18 @@ export class RaceRoom extends Server {
       await this.drainRaceResults();
     }
 
+    // Post-finish cleanup (public rooms only): evict still-attached sockets and
+    // reclaim storage once the results-viewing window closes, without gating on
+    // players.length === 0. Runs after captcha resolution and outbox drain so
+    // no owed row is lost.
+    if (await this.cleanupAfterFinish(now)) return;
+
     // Idle cleanup.
     if (this.state.idleCleanupAt != null && this.state.idleCleanupAt <= now && this.state.players.length === 0) {
+      if (!this.expiresWhenIdle()) {
+        await this.reclaimRoom(now);
+        return;
+      }
       const idleSince = this.state.lastActivityAt;
       const incarnation = this.state.incarnation ?? null;
       // Rows still owed to D1 outlive the room that ran the race: carry the
@@ -723,29 +732,15 @@ export class RaceRoom extends Server {
         this.state.pendingResults = owed;
         this.state.idleCleanupAt = now + RESULT_OUTBOX_TTL_MS;
       }
-      if (this.expiresWhenIdle()) {
-        // The room is reborn empty, not active: keep measuring the winddown
-        // from the last real activity, or this reset would silently hand it a
-        // fresh 30 minutes every time it emptied out. Keep its incarnation too:
-        // the room has not wound down, so its invite link stays valid until it
-        // does.
-        this.state.lastActivityAt = idleSince ?? now;
-        this.state.incarnation = incarnation;
-        await this.persist();
-        await this.scheduleNextAlarm();
-        return;
-      }
-      if (this.state.pendingResults.length > 0) {
-        // A public room is reclaimed by deleting its storage; with rows still
-        // owed that delete is the loss the outbox exists to prevent, so keep
-        // a stub state until the queue settles or expires.
-        await this.persist();
-        await this.scheduleNextAlarm();
-        return;
-      }
-      await this.ctx.storage.delete('state');
-      for (const c of this.getConnections()) closeQuietly(c, 'room expired');
-      // Don't broadcast; nobody's listening.
+      // The room is reborn empty, not active: keep measuring the winddown
+      // from the last real activity, or this reset would silently hand it a
+      // fresh 30 minutes every time it emptied out. Keep its incarnation too:
+      // the room has not wound down, so its invite link stays valid until it
+      // does.
+      this.state.lastActivityAt = idleSince ?? now;
+      this.state.incarnation = incarnation;
+      await this.persist();
+      await this.scheduleNextAlarm();
       return;
     }
 
@@ -757,9 +752,7 @@ export class RaceRoom extends Server {
         await this.expireRoom(now);
         return;
       }
-      await this.ctx.storage.delete('state');
-      this.state = this.freshState(this.name);
-      for (const c of this.getConnections()) closeQuietly(c, 'room expired');
+      await this.reclaimRoom(now);
       return;
     }
 
@@ -1701,17 +1694,27 @@ export class RaceRoom extends Server {
    */
   onRaceStarted() {}
 
+  /**
+   * Hook: reclaim a finished room even while sockets remain attached. Private
+   * rooms return false — their host can rematch and the 30-minute idle winddown
+   * already bounds them. PublicRaceRoom overrides this to evict idle
+   * post-finish sockets and delete DO storage after POST_FINISH_CLEANUP_MS.
+   */
+  async cleanupAfterFinish(/* now */) {
+    return false;
+  }
+
   publicState() {
     // Strip server-only Player fields (attempts/streak counters, identity), the
     // captcha table (seeds, answers, held result rows), the result outbox
     // (row payloads carry deviceId/userId), the unjoined flag (a lifecycle
     // detail no client acts on), the admission incarnation nonce (server-only),
-    // and the public room's pending lobby release (router bookkeeping; only
-    // PublicRaceRoom carries it) before broadcasting. `serverNow` is the room's
-    // clock at send, for a client reading race time off `raceStartedAt`
-    // (remote-runner.js).
+    // and the public room's pending lobby release / post-finish cleanup
+    // deadline (server bookkeeping; only PublicRaceRoom carries them) before
+    // broadcasting. `serverNow` is the room's clock at send, for a client
+    // reading race time off `raceStartedAt` (remote-runner.js).
     const {
-      captchaChallenges, unjoined, pendingResults, pendingLobbyRelease, incarnation,
+      captchaChallenges, unjoined, pendingResults, pendingLobbyRelease, postFinishCleanupAt, incarnation,
       ...rest
     } = this.state;
     return { ...rest, players: this.state.players.map(publicPlayer), serverNow: Date.now() };
@@ -1793,6 +1796,31 @@ export class RaceRoom extends Server {
     if (owed.length > 0) {
       await this.scheduleNextAlarm();
     } else {
+      await this.ctx.storage.deleteAlarm();
+    }
+    for (const c of this.getConnections()) closeQuietly(c, 'room expired');
+  }
+
+  /**
+   * Reclaim a non-winddown (public) room's storage and close any remaining
+   * sockets. If D1 outbox rows are still owed, keep an EXPIRED_ROOM_STATE stub
+   * (with expiredAt so cold wakes preserve pendingResults and RaceRoom.fetch
+   * refuses stale/passless reconnects) until idleCleanupAt retires it;
+   * otherwise delete both state and the alarm so no stray alarm can cold-wake
+   * and re-mint storage. Sockets close after reset so onClose writes nothing.
+   */
+  async reclaimRoom(now = Date.now()) {
+    const owed = owedResults(this.state, now);
+    this.state = this.freshState(this.name);
+    if (owed.length > 0) {
+      this.state.state = EXPIRED_ROOM_STATE;
+      this.state.expiredAt = now;
+      this.state.pendingResults = owed;
+      this.state.idleCleanupAt = now + RESULT_OUTBOX_TTL_MS;
+      await this.persist();
+      await this.scheduleNextAlarm();
+    } else {
+      await this.ctx.storage.delete('state');
       await this.ctx.storage.deleteAlarm();
     }
     for (const c of this.getConnections()) closeQuietly(c, 'room expired');
