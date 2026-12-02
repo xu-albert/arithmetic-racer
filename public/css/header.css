@@ -12,7 +12,7 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 0.6rem;
-  padding: 0.5rem 1rem;
+  padding: 0.5rem calc(1rem + env(safe-area-inset-right, 0px)) 0.5rem calc(1rem + env(safe-area-inset-left, 0px));
   background: #1e3a5f;
   font-family: "Quicksand", system-ui, sans-serif;
   color: #fff;

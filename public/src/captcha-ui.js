@@ -8,6 +8,7 @@
 // server re-offers it.
 
 import { createCaptchaSession } from './captcha-session.js';
+import { attachKeypad } from './keypad.js';
 
 export function attachCaptchaUI({ client }) {
   const banner = document.createElement('div');
@@ -36,10 +37,27 @@ export function attachCaptchaUI({ client }) {
     onChange: render,
   });
 
+  function submitAnswer() {
+    const raw = inputEl.value;
+    if (!raw.trim()) return;
+    if (session.submit(raw)) inputEl.value = '';
+  }
+
+  const keypad = attachKeypad({
+    input: inputEl,
+    container: banner,
+    onSubmit: submitAnswer,
+    className: 'captcha-keypad',
+  });
+  keypad.setDisabled(true);
+  keypad.element.classList.add('hidden');
+
   function render(view) {
     if (!view) {
       banner.classList.add('hidden');
       inputEl.value = '';
+      keypad.setDisabled(true);
+      keypad.element.classList.add('hidden');
       return;
     }
     const wasHidden = banner.classList.contains('hidden');
@@ -48,14 +66,14 @@ export function attachCaptchaUI({ client }) {
     problemEl.textContent = view.problem ?? '';
     countdownEl.textContent = view.secondsLeft == null ? '' : `${view.secondsLeft}s`;
     inputEl.classList.toggle('hidden', !view.answering);
-    if (view.answering && wasHidden) inputEl.focus();
+    keypad.element.classList.toggle('hidden', !view.answering);
+    keypad.setDisabled(!view.answering);
+    if (view.answering && wasHidden) inputEl.focus({ preventScroll: true });
   }
 
   function onKey(e) {
     if (e.key !== 'Enter') return;
-    const raw = inputEl.value;
-    if (!raw.trim()) return;
-    if (session.submit(raw)) inputEl.value = '';
+    submitAnswer();
   }
 
   inputEl.addEventListener('keydown', onKey);
@@ -64,6 +82,7 @@ export function attachCaptchaUI({ client }) {
   return () => {
     off();
     inputEl.removeEventListener('keydown', onKey);
+    keypad.destroy();
     session.destroy();
     banner.remove();
   };

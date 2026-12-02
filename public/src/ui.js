@@ -1,6 +1,8 @@
 // DOM bindings for the race screen. The only file that touches the DOM directly.
 // All state lives in runner.js; this module just renders runner events.
 
+import { attachKeypad } from './keypad.js';
+
 export function attachRaceUI({ runner, raceLength, screens }) {
   const track = document.getElementById('track');
   const problemQueue = document.getElementById('problem-queue');
@@ -83,6 +85,11 @@ export function attachRaceUI({ runner, raceLength, screens }) {
     problemQueue.style.transform = `translateY(-${idx * cachedRowHeight}px)`;
   }
 
+  function onResize() {
+    cachedRowHeight = 0;
+    updateQueue();
+  }
+
   updateQueue();
   scoreEl.textContent = `0 / ${raceLength}`;
   input.value = '';
@@ -95,6 +102,19 @@ export function attachRaceUI({ runner, raceLength, screens }) {
     if (!raw.trim()) return;
     runner.submitAnswer(raw);
     input.value = '';
+  }
+
+  const keypad = attachKeypad({
+    input,
+    container: screens.race,
+    onSubmit,
+    id: 'race-keypad',
+    className: 'race-keypad',
+  });
+
+  function setInputDisabled(flag) {
+    input.disabled = flag;
+    keypad.setDisabled(flag);
   }
 
   let resultsTimer = null;
@@ -203,13 +223,14 @@ export function attachRaceUI({ runner, raceLength, screens }) {
     const unclaimed =
       !active || active === document.body || active === input || active === bugReportLink;
     if (!unclaimed || modalIsOpen()) return;
-    input.focus();
+    input.focus({ preventScroll: true });
   }
 
   input.addEventListener('keydown', onKey);
   quitBtn.addEventListener('click', onQuit);
   bugReportLink?.addEventListener('click', restoreAnswerFocus);
   window.addEventListener('focus', restoreAnswerFocus);
+  window.addEventListener('resize', onResize);
 
   const unsubscribe = runner.on((event, data) => {
     if (event === 'countdown') {
@@ -218,8 +239,8 @@ export function attachRaceUI({ runner, raceLength, screens }) {
     } else if (event === 'start') {
       countdownEl.classList.add('hidden');
       countdownEl.textContent = '';
-      input.disabled = false;
-      input.focus();
+      setInputDisabled(false);
+      input.focus({ preventScroll: true });
     } else if (event === 'advance') {
       const car = carEls.get(data.laneId);
       if (car) car.style.setProperty('--progress', String(data.score / raceLength));
@@ -230,7 +251,7 @@ export function attachRaceUI({ runner, raceLength, screens }) {
         // has the earlier score. Derive the input from the authoritative state
         // each time rather than only ever closing it.
         const done = data.score >= raceLength || playerRacer.dropped;
-        input.disabled = done;
+        setInputDisabled(done);
         if (done) input.value = '';
         paintFinishBanner();
         updateQueue();
@@ -250,7 +271,7 @@ export function attachRaceUI({ runner, raceLength, screens }) {
       if (lane) lane.classList.add('dropped');
       // A seat the room dropped cannot score again; its answers are ignored on
       // both sides, so leave no box inviting them.
-      if (data.laneId === 'player') { input.disabled = true; input.value = ''; }
+      if (data.laneId === 'player') { setInputDisabled(true); input.value = ''; }
       paintFinishBanner();
       if (podium.childElementCount > 0) renderPodium();
     } else if (event === 'rename') {
@@ -262,15 +283,15 @@ export function attachRaceUI({ runner, raceLength, screens }) {
       if (podium.childElementCount > 0) renderPodium();
     } else if (event === 'catchup-start') {
       catchupPill.classList.remove('hidden');
-      input.disabled = true;
+      setInputDisabled(true);
     } else if (event === 'catchup-end') {
       catchupPill.classList.add('hidden');
       const done = playerRacer.score >= raceLength || playerRacer.dropped || runner.getState() === 'finished';
-      input.disabled = done;
+      setInputDisabled(done);
       if (done) input.value = '';
-      else input.focus();
+      else input.focus({ preventScroll: true });
     } else if (event === 'finish') {
-      input.disabled = true;
+      setInputDisabled(true);
       input.value = '';
       paintFinishBanner();
       renderPodium();
@@ -287,6 +308,8 @@ export function attachRaceUI({ runner, raceLength, screens }) {
     quitBtn.removeEventListener('click', onQuit);
     bugReportLink?.removeEventListener('click', restoreAnswerFocus);
     window.removeEventListener('focus', restoreAnswerFocus);
+    window.removeEventListener('resize', onResize);
+    keypad.destroy();
     unsubscribe();
     runner.stop();
     catchupPill.remove();
