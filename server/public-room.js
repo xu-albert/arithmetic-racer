@@ -120,7 +120,7 @@ export class PublicRaceRoom extends RaceRoom {
     // all disabled): assignsHost() keeps the base handler from marking the
     // first joiner isCreator. deviceId/userId are NOT re-stamped here: the
     // base handler already sets a validated deviceId from the message and
-    // userId from connection state (cookie-derived, unspoofable). Reading
+    // userId from connection state (session-derived, unspoofable). Reading
     // msg.userId would let any client attribute results to another account.
     const player = this.state.players.find((p) => !p.isBot && p.racerId === msg.playerId);
     // Every path `super` accepts leaves a seat carrying this racerId — a new

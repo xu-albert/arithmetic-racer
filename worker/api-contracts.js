@@ -32,7 +32,7 @@
  */
 
 /**
- * GET /api/me  (requires session cookie)
+ * GET /api/me  (requires session cookie or Bearer token)
  * Response: MeResponse  |  401 if no session
  *
  * @typedef {Object} MeResponse
@@ -72,7 +72,7 @@
  */
 
 /**
- * POST /api/me/username  (requires session cookie)
+ * POST /api/me/username  (requires session cookie or Bearer token)
  * Body: { username: string, deviceId?: string }
  *   The optional deviceId is used by the OAuth signup flow to claim recent
  *   anon races (runClaim in worker/auth.js) on first-username-set; ignored on
@@ -83,7 +83,7 @@
  */
 
 /**
- * GET /api/me/races?difficulty=…&before=…&limit=…   (requires session cookie)
+ * GET /api/me/races?difficulty=…&before=…&limit=…   (requires session cookie or Bearer token)
  *
  * ADDITIVE: the account's full race history, paged. /api/me's `recent` is
  * this endpoint's first page at limit 10 with no filter, and is unchanged.

@@ -1,7 +1,7 @@
 // POST /api/race-result handler.
 //
 // Persists a single finished race result row to D1. The same endpoint serves both
-// anonymous clients (no session cookie) and logged-in users; the handler
+// anonymous clients (no session) and logged-in users; the handler
 // decides whether to set user_id by reading the session.
 //
 // This handler does NOT run the anon -> registered claim flow. That is

@@ -3,9 +3,9 @@
 // Contracts: see worker/api-contracts.js (frozen).
 //
 // Auth: handlers that need a user_id read it via readUserId() in
-// worker/session.js, which resolves the better-auth session cookie. Tests
-// inject a user id through that module's _setTestUserId override instead of
-// signing in for real.
+// worker/session.js, which resolves the better-auth session (cookie or
+// Bearer token). Tests inject a user id through that module's _setTestUserId
+// override instead of signing in for real.
 
 import { db, withColumnFallback } from "../db.js";
 import { validateUsernameSync } from "../username-validator.js";
@@ -315,7 +315,7 @@ export async function handlePostUsername(request, env) {
     return Response.json({ error: "invalid_format" }, { status: 400 });
   }
   const username = body && typeof body === "object" ? body.username : undefined;
-  // deviceId is optional; only sent on first-username-set after Google OAuth
+  // deviceId is optional; only sent on first-username-set after OAuth
   // signup. Used to attribute recent anon races to this user (the email/password
   // signup path runs the claim from auth.js's databaseHooks instead).
   const deviceId = body && typeof body === "object" ? body.deviceId : undefined;

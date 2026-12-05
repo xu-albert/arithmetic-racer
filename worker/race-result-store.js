@@ -2,7 +2,7 @@
 // RaceRoom Durable Object call this so the insert lives in exactly one place.
 //
 // Payload shape mirrors the validated body of POST /api/race-result plus two
-// fields the route handler resolves itself: `user_id` (from session cookie)
+// fields the route handler resolves itself: `user_id` (from session)
 // and `room_id` (NULL for solo, room slug for room races).
 
 import { db } from "./db.js";
