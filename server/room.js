@@ -270,6 +270,7 @@ export function resetForRace(state) {
     p.dnf = false;
     p.resultHeld = false;
     p.catchUpBatchId = null;
+    p.gradedWrongSeqs = [];
   }
   state.problemSequence = [];
   state.raceStartedAt = null;
@@ -312,6 +313,7 @@ export function publicPlayer(p) {
   // (see nextBroadcastId).
   const {
     attempts, longestStreak, currentStreak, deviceId, userId, racerId, connId, resultHeld, departed, catchUpBatchId,
+    gradedWrongSeqs,
     ...rest
   } = p;
   return { ...rest, isGuest: !userId };
@@ -899,6 +901,11 @@ export class RaceRoom extends Server {
       // Id of the last catch-up batch graded for this seat this race; see
       // gradeCatchUp. Server-only, stripped by publicPlayer.
       catchUpBatchId: null,
+      // Client answer sequence ids already graded as wrong at the seat's
+      // current score (cleared on every score advance and race reset). Keeps
+      // half-open live wrong answers and reconnect catch-up strictly
+      // idempotent. Server-only, stripped by publicPlayer.
+      gradedWrongSeqs: [],
       deviceId: isValidDeviceId(msg.deviceId) ? msg.deviceId : null,
       userId: currentConnState.userId ?? null,
     };
@@ -993,17 +1000,40 @@ export class RaceRoom extends Server {
     await this.scheduleNextAlarm();
   }
 
+  recordGradedWrongSeq(player, seq) {
+    const seen = (player.gradedWrongSeqs ??= []);
+    if (seen.includes(seq)) return;
+    seen.push(seq);
+    const maxSeen = CATCHUP_MAX_ENTRIES_PER_PROBLEM * this.state.raceLength;
+    if (seen.length > maxSeen) seen.splice(0, seen.length - maxSeen);
+  }
+
   async handleAnswer(connection, msg) {
     const player = this.playerFor(connection);
     if (!player) return;
     if (this.state.state !== 'racing') return;
     if (player.dropped || player.score >= this.state.raceLength) return;
 
+    // Optional positional and sequence metadata carried by clients that buffer
+    // unacknowledged live answers for half-open reconnect catch-up. A stale
+    // live frame from a previous socket whose problem was already graded (or
+    // whose wrong seq was already counted at this score) is ignored rather
+    // than mis-graded against a later problem or double-counted.
+    if (msg.index !== undefined) {
+      if (!Number.isInteger(msg.index) || msg.index !== player.score) return;
+    }
+    const hasSeq = msg.seq !== undefined;
+    if (hasSeq) {
+      if (!Number.isSafeInteger(msg.seq) || msg.seq <= 0) return;
+      if ((player.gradedWrongSeqs ?? []).includes(msg.seq)) return;
+    }
+
     const problem = this.state.problemSequence[player.score];
     if (!problem) return;
 
     if (validateAnswer(problem, msg.value)) {
       player.score += 1;
+      player.gradedWrongSeqs = [];
       player.attempts += 1;
       player.currentStreak += 1;
       if (player.currentStreak > player.longestStreak) {
@@ -1044,7 +1074,12 @@ export class RaceRoom extends Server {
     } else {
       player.attempts += 1;
       player.currentStreak = 0;
-      this.broadcast(JSON.stringify({ type: 'wrong', playerId: player.id }));
+      if (hasSeq) this.recordGradedWrongSeq(player, msg.seq);
+      this.broadcast(JSON.stringify({
+        type: 'wrong',
+        playerId: player.id,
+        ...(hasSeq && { seq: msg.seq }),
+      }));
       // Public rooms have no activity flush to save these stats before hibernation.
       await this.persist();
     }
@@ -1086,7 +1121,8 @@ export class RaceRoom extends Server {
     if (!Array.isArray(entries)
       || !Number.isSafeInteger(msg.batchId)
       || entries.length > CATCHUP_MAX_ENTRIES_PER_PROBLEM * this.state.raceLength
-      || entries.some((e) => !Number.isInteger(e?.index) || e.index < 0)) {
+      || entries.some((e) => !Number.isInteger(e?.index) || e.index < 0
+        || (e.seq !== undefined && (!Number.isSafeInteger(e.seq) || e.seq <= 0)))) {
       this.sendCatchUpAck(connection, player, { rejected: 'oversize' });
       return;
     }
@@ -1119,10 +1155,15 @@ export class RaceRoom extends Server {
       if (entry.index < player.score) { skipped++; continue; }
       if (entry.index > player.score) { skipped++; gaps.push(entry.index); continue; }
       if (player.score >= this.state.raceLength) { skipped++; continue; }
+      if (entry.seq !== undefined && (player.gradedWrongSeqs ?? []).includes(entry.seq)) {
+        skipped++;
+        continue;
+      }
       const problem = this.state.problemSequence[player.score];
       if (!problem) { skipped++; continue; }
       if (validateAnswer(problem, entry.value)) {
         player.score += 1;
+        player.gradedWrongSeqs = [];
         player.currentStreak += 1;
         if (player.currentStreak > player.longestStreak) player.longestStreak = player.currentStreak;
         if (player.score >= this.state.raceLength) {
@@ -1131,6 +1172,7 @@ export class RaceRoom extends Server {
         }
       } else {
         player.currentStreak = 0;
+        if (entry.seq !== undefined) this.recordGradedWrongSeq(player, entry.seq);
       }
       player.attempts += 1;
       applied++;

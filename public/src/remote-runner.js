@@ -9,6 +9,7 @@ import { validateAnswer } from './game.js';
 import { scoreBotAt } from './bot-timeline.js';
 import { rankRacers } from './rankings.js';
 import { CATCHUP_MAX_ENTRIES_PER_PROBLEM } from './catch-up-rules.js';
+import { ROOM_EXPIRED_TYPE } from './room-expiry.js';
 
 const PLAYER_ALIAS = 'player';
 
@@ -66,28 +67,42 @@ export function createRemoteRunner({ roomClient, initialState, youAre, onLocalQu
   let raceStartedAtMs = initialState.raceStartedAt ?? null;
   let lastCountdownN = null;
 
-  // The per-race outbox: answers typed while the socket was down, as
-  // {index, value} — index is the local score the answer was typed against,
-  // so a wrong answer (which keeps the score) is another entry at the same
-  // index. Held here rather than in the socket's generic queue: on reconnect
-  // they go out as one `catch-up` message the room grades positionally, which
-  // neither outruns the server's 20/s limiter nor lets a rollback window
-  // mis-grade a retype. Cleared only by the room's `catch-up-ack` — until then
-  // the batch is replayed verbatim, under the same `outboxBatchId`, if the
-  // socket drops again mid-drain; the room grades an id only once.
-  // Only answers typed once readyState has left OPEN land here: one sent on a
-  // half-open socket that still reports OPEN is lost, and the entries after it
-  // then reach the room as gaps it skips and reports.
+  // The per-race outbox and unacknowledged live-send buffer.
+  //
+  // Every in-race answer is assigned a strictly increasing `seq` and recorded
+  // as `{ index, value, seq, correct, sentAt }`:
+  // - When the socket looks OPEN, the answer is sent live AND retained in
+  //   `pendingLive` until the room acknowledges it (`advance` / `state` moving
+  //   past `index`, or `wrong` echoing `seq` / FIFO wrong). If the TCP
+  //   connection was silently half-open, those unacknowledged entries survive
+  //   the eventual drop and are folded ahead of offline answers into the
+  //   reconnect `catch-up` batch in submission order.
+  // - When the socket is already down, answers land directly in `outbox` (or
+  //   `deferredOutbox` if a previous batch is still awaiting its ack, keeping
+  //   the in-flight batch immutable under `outboxBatchId` for replay).
+  // - On reconnect (`onOpen`, right after room-client sends `hello`),
+  //   `pendingLive` and `outbox` fold into one ordered `catch-up` message under
+  //   one `outboxBatchId`. Cleared only by `catch-up-ack` (or race settle /
+  //   reset / quit / expiry). Until the ack lands, a second drop replays the
+  //   exact same batch under the same id, which the room grades at most once.
+  const pendingLive = [];
   const outbox = [];
+  const deferredOutbox = [];
   let outboxBatchId = null;
+  let outboxSent = false;
   let awaitingCatchUpAck = false;
   // Strictly increasing within this runner, and seeded from the clock so a
-  // runner rebuilt by a reload mid-race never reissues an id the room has
-  // already recorded for this seat.
+  // runner rebuilt by a reload mid-race never reissues an id or answer seq the
+  // room has already recorded for this seat.
   let lastBatchId = 0;
   function nextBatchId() {
     lastBatchId = Math.max(lastBatchId + 1, Date.now());
     return lastBatchId;
+  }
+  let lastAnswerSeq = 0;
+  function nextAnswerSeq() {
+    lastAnswerSeq = Math.max(lastAnswerSeq + 1, Date.now());
+    return lastAnswerSeq;
   }
   // The room's own cap, so an honest client never sends a batch it rejects.
   const outboxMax = CATCHUP_MAX_ENTRIES_PER_PROBLEM * raceLength;
@@ -100,19 +115,75 @@ export function createRemoteRunner({ roomClient, initialState, youAre, onLocalQu
     return outbox.length > 0 || awaitingCatchUpAck;
   }
 
+  function pendingTotal() {
+    return pendingLive.length + outbox.length + deferredOutbox.length;
+  }
+
+  function clearPending() {
+    pendingLive.length = 0;
+    outbox.length = 0;
+    deferredOutbox.length = 0;
+    outboxBatchId = null;
+    outboxSent = false;
+    awaitingCatchUpAck = false;
+  }
+
+  function prunePendingByScore(score) {
+    if (!Number.isInteger(score)) return;
+    for (let i = pendingLive.length - 1; i >= 0; i--) {
+      if (pendingLive[i].index < score) pendingLive.splice(i, 1);
+    }
+    if (!outboxSent && !awaitingCatchUpAck) {
+      for (let i = outbox.length - 1; i >= 0; i--) {
+        if (outbox[i].index < score) outbox.splice(i, 1);
+      }
+      if (outbox.length === 0) outboxBatchId = null;
+    }
+    for (let i = deferredOutbox.length - 1; i >= 0; i--) {
+      if (deferredOutbox[i].index < score) deferredOutbox.splice(i, 1);
+    }
+  }
+
+  function acknowledgePendingWrong(seq) {
+    if (Number.isSafeInteger(seq)) {
+      const idx = pendingLive.findIndex((e) => e.seq === seq);
+      if (idx >= 0) pendingLive.splice(idx, 1);
+      return;
+    }
+    // Older servers that do not echo `seq` on `wrong` still process frames in
+    // FIFO order, so acknowledge the earliest unacked wrong submission.
+    const idx = pendingLive.findIndex((e) => !e.correct);
+    if (idx >= 0) pendingLive.splice(idx, 1);
+  }
+
+  function foldPendingIntoOutbox() {
+    if (pendingLive.length === 0 || outboxSent) return;
+    const combined = [...pendingLive, ...outbox].sort((a, b) => a.seq - b.seq);
+    outbox.length = 0;
+    for (let i = 0; i < combined.length && i < outboxMax; i++) {
+      outbox.push(combined[i]);
+    }
+    pendingLive.length = 0;
+  }
+
   // After hello (the room-client's own open handler runs first, so the seat
   // is already resolved when this arrives). The input pauses on
   // 'catchup-start' until the ack — a snapshot mid-drain still carries the
   // pre-outage scores, and anything typed against it would grade wrong.
   function flushOutbox() {
-    if (outbox.length === 0 || awaitingCatchUpAck || stopped) return;
+    if (awaitingCatchUpAck || stopped) return;
     if (!raceStarted || raceSettled) {
-      outbox.length = 0;
+      clearPending();
       return;
     }
+    foldPendingIntoOutbox();
+    if (outbox.length === 0) return;
+    if (outboxBatchId == null) outboxBatchId = nextBatchId();
     awaitingCatchUpAck = true;
-    roomClient.send({ type: 'catch-up', batchId: outboxBatchId, raceStartedAt: raceStartedAtMs, entries: outbox });
-    emit('catchup-start', { pending: outbox.length });
+    outboxSent = true;
+    const entries = outbox.map(({ index, value, seq }) => ({ index, value, seq }));
+    roomClient.send({ type: 'catch-up', batchId: outboxBatchId, raceStartedAt: raceStartedAtMs, entries });
+    emit('catchup-start', { pending: entries.length });
   }
 
   const offOpen = roomClient.onOpen(() => {
@@ -424,10 +495,10 @@ export function createRemoteRunner({ roomClient, initialState, youAre, onLocalQu
     if (raceSettled) return;
     raceSettled = true;
     raceStarted = true;
-    // The race is over; any batch still held belongs to it and the server
-    // would no-op it. A late ack is still handled harmlessly below.
-    outbox.length = 0;
-    awaitingCatchUpAck = false;
+    // The race is over; any batch or unacked live answers still held belong to
+    // it and the server would no-op them. A late ack is still handled
+    // harmlessly below.
+    clearPending();
     if (botRafId) { cancelAnimationFrame(botRafId); botRafId = null; }
     for (const r of racers) {
       if (r.isBot && r.finishMs == null && !r.dropped) r.dnf = true;
@@ -458,6 +529,28 @@ export function createRemoteRunner({ roomClient, initialState, youAre, onLocalQu
         // whole world below and announcing again would double every event.
         const wasMounted = startDelivered;
         observeServerClock(msg.state.serverNow);
+        if (msg.state.state === 'lobby' || msg.state.state === 'countdown') {
+          clearPending();
+        } else if (msg.state.state === 'racing') {
+          if (raceStartedAtMs != null && msg.state.raceStartedAt != null && msg.state.raceStartedAt !== raceStartedAtMs) {
+            clearPending();
+          } else {
+            const serverMe = (msg.state.players ?? []).find((p) => aliasId(p.id, youAre) === PLAYER_ALIAS);
+            if (serverMe) {
+              if (serverMe.dropped || (serverMe.score != null && serverMe.score >= raceLength)) {
+                pendingLive.length = 0;
+                deferredOutbox.length = 0;
+                if (!awaitingCatchUpAck) {
+                  outbox.length = 0;
+                  outboxBatchId = null;
+                  outboxSent = false;
+                }
+              } else if (serverMe.score != null) {
+                prunePendingByScore(serverMe.score);
+              }
+            }
+          }
+        }
         const changed = reconcilePlayers(msg.state.players, msg.state.state, msg.state.mode);
         if (msg.state.state === 'finished' && !raceSettled) {
           changed.push(...adoptFinalRows(msg.state.lastRace?.botRows, { bots: true }));
@@ -497,6 +590,9 @@ export function createRemoteRunner({ roomClient, initialState, youAre, onLocalQu
       }
       case 'race-start': {
         observeServerClock(msg.serverNow);
+        if (raceStartedAtMs != null && msg.raceStartedAt != null && msg.raceStartedAt !== raceStartedAtMs) {
+          clearPending();
+        }
         sequence = msg.sequence;
         raceStartedAtMs = msg.raceStartedAt;
         beginRace();
@@ -523,6 +619,7 @@ export function createRemoteRunner({ roomClient, initialState, youAre, onLocalQu
         // at best, and it is ranked against opponents' times the room stamped
         // itself.
         if (r.id === PLAYER_ALIAS) {
+          prunePendingByScore(msg.score);
           const ahead = msg.score > r.score;
           const restamped = msg.finishMs != null && msg.finishMs !== r.finishMs;
           if (!ahead && !restamped) break;
@@ -542,14 +639,26 @@ export function createRemoteRunner({ roomClient, initialState, youAre, onLocalQu
         break;
       }
       case 'wrong': {
-        // Local player's wrong was already shown optimistically; suppress.
-        // Opponents' wrong answers don't shake anyone's input by design.
+        // Local player's wrong was already shown optimistically; suppress UI
+        // shake, but still acknowledge the pending live submission so it does
+        // not linger in the buffer until reconnect.
+        const r = findRacer(msg.playerId);
+        if (r?.id === PLAYER_ALIAS) acknowledgePendingWrong(msg.seq);
         break;
       }
       case 'drop': {
         const r = findRacer(msg.playerId);
         if (!r) break;
         r.dropped = true;
+        if (r.id === PLAYER_ALIAS) {
+          pendingLive.length = 0;
+          deferredOutbox.length = 0;
+          if (!awaitingCatchUpAck) {
+            outbox.length = 0;
+            outboxBatchId = null;
+            outboxSent = false;
+          }
+        }
         emit('drop', { laneId: r.id });
         break;
       }
@@ -562,8 +671,11 @@ export function createRemoteRunner({ roomClient, initialState, youAre, onLocalQu
         // seat's grace ran out in a finished room).
         awaitingCatchUpAck = false;
         outbox.length = 0;
+        outboxBatchId = null;
+        outboxSent = false;
         const me = racers.find((r) => r.id === PLAYER_ALIAS);
         if (me && !raceSettled && Number.isInteger(msg.finalScore)) {
+          prunePendingByScore(msg.finalScore);
           const changed = msg.finalScore !== me.score || (msg.finishMs ?? null) !== me.finishMs;
           me.score = msg.finalScore;
           me.finishMs = msg.finishMs ?? null;
@@ -573,7 +685,30 @@ export function createRemoteRunner({ roomClient, initialState, youAre, onLocalQu
             if (next && me.score < raceLength) emit('problem', { problem: next });
           }
         }
+        if (
+          !raceSettled
+          && !msg.rejected
+          && me
+          && !me.dropped
+          && me.score < raceLength
+          && deferredOutbox.length > 0
+        ) {
+          outbox.push(...deferredOutbox);
+          deferredOutbox.length = 0;
+          outboxBatchId = nextBatchId();
+          if (socketOnline()) {
+            flushOutbox();
+            break;
+          }
+        } else {
+          deferredOutbox.length = 0;
+          if (msg.rejected === 'no-seat') pendingLive.length = 0;
+        }
         emit('catchup-end', { rejected: msg.rejected ?? null, gaps: msg.gaps ?? [] });
+        break;
+      }
+      case ROOM_EXPIRED_TYPE: {
+        clearPending();
         break;
       }
       case 'player-left': {
@@ -632,24 +767,47 @@ export function createRemoteRunner({ roomClient, initialState, youAre, onLocalQu
       // scoring one locally would only invent progress the server will deny.
       if (raceSettled) return { correct: true };
       const me = racers.find((r) => r.id === PLAYER_ALIAS);
+      const canScore = !!(me && !me.dropped && me.score < raceLength);
+      const problem = canScore ? sequence[me.score] ?? null : null;
+      const isCorrect = problem ? validateAnswer(problem, raw) : false;
       if (socketOnline()) {
-        // Always relay to server; server is the source of truth.
-        roomClient.send({ type: 'answer', value: raw });
-      } else if (me && !me.dropped && me.score < raceLength && outbox.length < outboxMax) {
+        if (problem) {
+          const index = me.score;
+          const seq = nextAnswerSeq();
+          // Always relay to server; server is the source of truth. Retain
+          // until the room echoes advancement/wrong/state so answers sent on a
+          // half-open socket survive a drop and fold into reconnect catch-up.
+          roomClient.send({ type: 'answer', value: raw, index, seq });
+          if (raceStarted && pendingTotal() < outboxMax) {
+            pendingLive.push({ index, value: raw, seq, correct: isCorrect, sentAt: Date.now() });
+          }
+        } else {
+          roomClient.send({ type: 'answer', value: raw });
+        }
+      } else if (problem && raceStarted && pendingTotal() < outboxMax) {
         // Socket down: hold the answer against the problem it was typed at,
         // for the catch-up batch on reconnect. Past the cap the answer is
         // simply not held — the ack's finalScore corrects the screen.
-        if (outbox.length === 0) outboxBatchId = nextBatchId();
-        outbox.push({ index: me.score, value: raw });
+        const entry = {
+          index: me.score,
+          value: raw,
+          seq: nextAnswerSeq(),
+          correct: isCorrect,
+          sentAt: Date.now(),
+        };
+        if (outboxSent) {
+          deferredOutbox.push(entry);
+        } else {
+          if (outbox.length === 0 && outboxBatchId == null) outboxBatchId = nextBatchId();
+          outbox.push(entry);
+        }
       }
       // Optimistic local update — your own car moves on press, no waiting on
       // the server round-trip. Server's later `advance`/`wrong` for self is
       // suppressed unless server's score gets ahead of ours (rare); while the
       // outbox is draining, snapshots don't roll this back at all.
-      if (!me || me.dropped || me.score >= raceLength) return { correct: true };
-      const problem = sequence[me.score];
       if (!problem) return { correct: true };
-      if (validateAnswer(problem, raw)) {
+      if (isCorrect) {
         me.score += 1;
         // Provisional, and only an estimate of the room's clock: the room
         // restamps it on its own the moment its `advance` echoes back.
@@ -670,11 +828,13 @@ export function createRemoteRunner({ roomClient, initialState, youAre, onLocalQu
       return raceStarted ? 'racing' : 'idle';
     },
     quit() {
+      clearPending();
       roomClient.send({ type: 'quit' });
       if (typeof onLocalQuit === 'function') onLocalQuit();
     },
     stop() {
       stopped = true;
+      clearPending();
       if (botRafId) { cancelAnimationFrame(botRafId); botRafId = null; }
       offOpen();
       unsubscribe();
