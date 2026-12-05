@@ -26,8 +26,8 @@ import { logError, KINDS } from '../worker/logger.js';
 // every pick for the difficulty routes here — the wedged-lane failure. The
 // release is retried on the room's shared alarm at this cadence, up to
 // LOBBY_RELEASE_MAX_ATTEMPTS in all; past that the router has been unreachable
-// for most of a minute and handleHello is the backstop (every hello that
-// reaches a room past its lobby re-attempts the release).
+// for most of a minute and handleHello (plus onConnect on an expired outbox
+// stub) is the backstop (every arrival past the lobby re-attempts the release).
 export const LOBBY_RELEASE_RETRY_MS = 10 * 1000;
 export const LOBBY_RELEASE_MAX_ATTEMPTS = 5;
 
@@ -57,6 +57,14 @@ export class PublicRaceRoom extends RaceRoom {
     }
   }
 
+  /**
+   * Unpin LobbyRouter when a fresh-pass joiner hits an EXPIRED_ROOM_STATE
+   * outbox stub: RaceRoom.onConnect closes the socket before handleHello can
+   * run its backstop, which would otherwise leave the difficulty lane wedged on
+   * this stub for up to RESULT_OUTBOX_TTL_MS. If reclaimRoom() cleared the stub
+   * while awaiting the router RPC, still send room-expired and close the socket
+   * rather than admitting it into a fresh lobby.
+   */
   async onConnect(connection, ctx) {
     if (this.state.state === EXPIRED_ROOM_STATE) {
       if (this.state.difficulty) await this.releaseLobbyFromHello();
@@ -521,14 +529,14 @@ export class PublicRaceRoom extends RaceRoom {
   }
 
   /**
-   * The backstop release a hello triggers. Any socket can send hellos, so it
-   * reaches the difficulty's router at most once per LOBBY_RELEASE_RETRY_MS
-   * per room: a release started inside that window has already cleared the
-   * pointer, is still clearing it, or armed the alarm's retry. The one
-   * release that does none of those — the attempt that exhausts the retries —
-   * lifts the window (see releaseLobby), so the next refused hello is the
-   * backstop at once. In memory on purpose — an evicted room forgetting it
-   * costs one extra call.
+   * The backstop release a hello (or an expired-stub onConnect) triggers. Any
+   * socket can send hellos, so it reaches the difficulty's router at most once
+   * per LOBBY_RELEASE_RETRY_MS per room: a release started inside that window
+   * has already cleared the pointer, is still clearing it, or armed the
+   * alarm's retry. The one release that does none of those — the attempt that
+   * exhausts the retries — lifts the window (see releaseLobby), so the next
+   * refused hello is the backstop at once. In memory on purpose — an evicted
+   * room forgetting it costs one extra call.
    */
   async releaseLobbyFromHello() {
     const now = Date.now();
@@ -544,11 +552,16 @@ export class PublicRaceRoom extends RaceRoom {
    * wedged the difficulty's lane on this room's name; it now records a
    * pending release in state — persisted, so a DO restart replays it — and
    * the alarm retries it up to LOBBY_RELEASE_MAX_ATTEMPTS times. Past the cap
-   * the retry disarms: the dead-end gate in handleHello re-attempts the
-   * release the next time matchmaking routes a joiner here, which is also
-   * fresh evidence the lane is in use.
+   * the retry disarms: the dead-end gate in handleHello (and onConnect for an
+   * EXPIRED_ROOM_STATE outbox stub) re-attempts the release the next time
+   * matchmaking routes a joiner here, which is also fresh evidence the lane is
+   * in use.
    */
   async releaseLobby() {
+    // Capture the state reference before awaiting the cross-DO RPC: the DO
+    // input gate opens across stub.release(), so reclaimRoom() may replace
+    // this.state mid-await. Bailing out if it changed prevents re-persisting
+    // deleted storage.
     const state = this.state;
     try {
       const stub = this.env.LobbyRouter.get(this.env.LobbyRouter.idFromName(state.difficulty));

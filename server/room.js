@@ -1804,10 +1804,12 @@ export class RaceRoom extends Server {
   /**
    * Reclaim a non-winddown (public) room's storage and close any remaining
    * sockets. If D1 outbox rows are still owed, keep an EXPIRED_ROOM_STATE stub
-   * (with expiredAt so cold wakes preserve pendingResults and RaceRoom.fetch
-   * refuses stale/passless reconnects) until idleCleanupAt retires it;
-   * otherwise delete both state and the alarm so no stray alarm can cold-wake
-   * and re-mint storage. Sockets close after reset so onClose writes nothing.
+   * (preserving expiredAt and any pendingLobbyRelease so cold wakes keep
+   * pendingResults, RaceRoom.fetch refuses stale/passless reconnects, and
+   * PublicRaceRoom.onAlarm keeps retrying router release) until idleCleanupAt
+   * retires it; otherwise delete both state and the alarm so no stray alarm
+   * can cold-wake and re-mint storage. Sockets close after reset so onClose
+   * writes nothing.
    */
   async reclaimRoom(now = Date.now()) {
     const owed = owedResults(this.state, now);
