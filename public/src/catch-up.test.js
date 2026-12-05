@@ -713,44 +713,51 @@ describe('half-open WebSocket pending live answers', () => {
     assert.equal(client.catchUps()[0].entries.length, cap);
   });
 
-  test('an offline submission during a second drop mid-drain does not mutate the in-flight batch and flushes in a follow-up batch', () => {
+  test('submissions while a catch-up batch is in flight are ignored and leave the batch immutable across replays', () => {
     const client = fakeRoomClient();
     const runner = createRemoteRunner({ roomClient: client, initialState: lobbyState(), youAre: ME });
     startRace(client, runner);
     const events = record(runner);
 
     runner.submitAnswer('2'); // half-open live at index 0
+    const liveCountBefore = client.answers().length;
     client.drop();
     client.reopen();
     assert.equal(client.catchUps().length, 1);
     const firstBatch = client.catchUps()[0];
+    events.length = 0;
 
-    // Second drop before first batch's ack; an extra answer is submitted while offline.
+    // Online submission while awaiting catch-up-ack must be ignored.
+    runner.submitAnswer('4');
+    assert.equal(client.answers().length, liveCountBefore);
+    assert.equal(runner.racers.find((r) => r.id === 'player').score, 1);
+    assert.equal(events.length, 0);
+
+    // Second drop before ack + offline submission must also be ignored and leave the batch immutable.
     client.drop();
-    runner.submitAnswer('4'); // index 1 — must not mutate firstBatch
-    client.reopen();
+    runner.submitAnswer('4');
+    assert.equal(runner.racers.find((r) => r.id === 'player').score, 1);
+    assert.equal(events.length, 0);
 
+    client.reopen();
     assert.equal(client.catchUps().length, 2);
     assert.equal(client.catchUps()[1].batchId, firstBatch.batchId);
     assert.deepEqual(client.catchUps()[1].entries, firstBatch.entries);
 
-    // First batch acks -> follow-up batch for index 1 goes out under a fresh batchId.
+    events.length = 0;
     client.receive({
       type: 'catch-up-ack',
       applied: 1, skipped: 0, gaps: [], rejected: null,
       finalScore: 1, finishMs: null,
     });
-    assert.equal(client.catchUps().length, 3);
-    const followUp = client.catchUps()[2];
-    assert.ok(followUp.batchId > firstBatch.batchId);
-    assert.deepEqual(followUp.entries.map(({ index, value }) => ({ index, value })), [{ index: 1, value: '4' }]);
-    assert.equal(events.filter((e) => e.event === 'catchup-end').length, 0, 'stays paused until follow-up acks');
+    assert.equal(client.catchUps().length, 2, 'no follow-up batch sent');
+    assert.deepEqual(events, [{ event: 'catchup-end', data: { rejected: null, gaps: [] } }]);
 
-    client.receive({
-      type: 'catch-up-ack',
-      applied: 1, skipped: 0, gaps: [], rejected: null,
-      finalScore: 2, finishMs: null,
-    });
-    assert.equal(events.filter((e) => e.event === 'catchup-end').length, 1);
+    // After catchup-end, normal live submissions resume at index 1.
+    runner.submitAnswer('4');
+    assert.equal(client.answers().length, liveCountBefore + 1);
+    assert.equal(client.answers().at(-1).index, 1);
+    assert.equal(client.answers().at(-1).value, '4');
+    assert.equal(runner.racers.find((r) => r.id === 'player').score, 2);
   });
 });
