@@ -91,7 +91,9 @@ Traps this arrangement sets:
   `server/room-answer-persistence.test.js`.
 - **`PublicRaceRoom.expiresWhenIdle()` returns false**, and everything winddown
   reads that hook. Quickmatch rooms are single-shot and unlinkable, so
-  auto-start and idle cleanup already reclaim them. A refused socket still
+  auto-start, idle cleanup, and post-finish cleanup (`POST_FINISH_CLEANUP_MS`,
+  enforced via `cleanupAfterFinish()` even while sockets remain attached)
+  reclaim them. A refused or post-finish-evicted socket still
   lands a Quick Match player on the expired screen, which is why
   `expiredScreen()` picks its copy and exit by mode. Gate any new lifecycle
   behavior on the same hook. It is also why the race deadline above is not
