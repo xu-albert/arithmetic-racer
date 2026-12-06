@@ -11,6 +11,7 @@ import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRemoteRunner } from './remote-runner.js';
 import { CATCHUP_MAX_ENTRIES_PER_PROBLEM } from './catch-up-rules.js';
+import { ROOM_EXPIRED_TYPE } from './room-expiry.js';
 
 const ME = 'p-2';
 const SEQ = [
@@ -103,17 +104,22 @@ describe('the offline outbox', () => {
 
     assert.equal(client.answers().length, 0);
     assert.equal(client.catchUps().length, 1);
-    const { batchId, ...batch } = client.catchUps()[0];
+    const { batchId, entries, ...batch } = client.catchUps()[0];
     assert.ok(Number.isSafeInteger(batchId));
     assert.deepEqual(batch, {
       type: 'catch-up',
       raceStartedAt: 10_000,
-      entries: [
+    });
+    assert.deepEqual(
+      entries.map(({ index, value }) => ({ index, value })),
+      [
         { index: 0, value: '2' },
         { index: 1, value: '9' },
         { index: 1, value: '4' },
       ],
-    });
+    );
+    assert.ok(entries.every((e) => Number.isSafeInteger(e.seq) && e.seq > 0));
+    assert.ok(entries[0].seq < entries[1].seq && entries[1].seq < entries[2].seq);
     assert.deepEqual(events.filter((e) => e.event === 'catchup-start'), [
       { event: 'catchup-start', data: { pending: 3 } },
     ]);
@@ -177,7 +183,10 @@ describe('the offline outbox', () => {
 
     // Outbox cleared: the next answer is an ordinary live answer.
     runner.submitAnswer('6');
-    assert.deepEqual(client.answers(), [{ type: 'answer', value: '6' }]);
+    assert.equal(client.answers().length, 1);
+    assert.equal(client.answers()[0].value, '6');
+    assert.equal(client.answers()[0].index, 2);
+    assert.ok(Number.isSafeInteger(client.answers()[0].seq) && client.answers()[0].seq > 0);
   });
 
   test('an ack with no seat behind it lifts the pause and leaves the lane alone', () => {
@@ -200,7 +209,9 @@ describe('the offline outbox', () => {
     assert.equal(runner.racers.find((r) => r.id === 'player').score, 1);
     assert.deepEqual(events, [{ event: 'catchup-end', data: { rejected: 'no-seat', gaps: [] } }]);
     runner.submitAnswer('4');
-    assert.deepEqual(client.answers(), [{ type: 'answer', value: '4' }], 'the outbox is drained');
+    assert.equal(client.answers().length, 1, 'the outbox is drained');
+    assert.equal(client.answers()[0].value, '4');
+    assert.equal(client.answers()[0].index, 1);
   });
 
   test('a revoked optimistic finish comes back as a null finishMs', () => {
@@ -246,10 +257,14 @@ describe('the offline outbox', () => {
     assert.equal(client.catchUps().length, 2);
     const [first, resend] = client.catchUps();
     assert.equal(resend.batchId, first.batchId);
-    assert.deepEqual(resend.entries, [
-      { index: 0, value: '2' },
-      { index: 1, value: '4' },
-    ]);
+    assert.deepEqual(resend.entries, first.entries);
+    assert.deepEqual(
+      resend.entries.map(({ index, value }) => ({ index, value })),
+      [
+        { index: 0, value: '2' },
+        { index: 1, value: '4' },
+      ],
+    );
   });
 
   test('the next outage after an ack is a new batch with a new id', () => {
@@ -271,7 +286,11 @@ describe('the offline outbox', () => {
 
     const [first, second] = client.catchUps();
     assert.ok(second.batchId > first.batchId);
-    assert.deepEqual(second.entries, [{ index: 1, value: '9' }]);
+    assert.deepEqual(
+      second.entries.map(({ index, value }) => ({ index, value })),
+      [{ index: 1, value: '9' }],
+    );
+    assert.ok(second.entries[0].seq > first.entries[0].seq);
   });
 
   test('a finished snapshot arriving mid-drain settles the race from the room\'s row', () => {
@@ -367,5 +386,378 @@ describe('the offline outbox', () => {
     client.reopen();
     const batch = client.catchUps()[0];
     assert.equal(batch.entries.length, CATCHUP_MAX_ENTRIES_PER_PROBLEM * SEQ.length);
+  });
+});
+
+describe('half-open WebSocket pending live answers', () => {
+  test('unacknowledged live-sent answers fold into catch-up on reconnect even with no offline answers', () => {
+    const client = fakeRoomClient();
+    const runner = createRemoteRunner({ roomClient: client, initialState: lobbyState(), youAre: ME });
+    startRace(client, runner);
+    const events = record(runner);
+
+    // Socket still reports OPEN (half-open TCP): sent on wire, never echoed.
+    runner.submitAnswer('2');
+    runner.submitAnswer('4');
+    assert.equal(client.answers().length, 2);
+    const [a0, a1] = client.answers();
+
+    // OS eventually detects the drop and PartySocket reconnects.
+    client.drop();
+    client.reopen();
+
+    assert.equal(client.catchUps().length, 1);
+    const batch = client.catchUps()[0];
+    assert.deepEqual(batch.entries, [
+      { index: 0, value: '2', seq: a0.seq },
+      { index: 1, value: '4', seq: a1.seq },
+    ]);
+    assert.deepEqual(events.filter((e) => e.event === 'catchup-start'), [
+      { event: 'catchup-start', data: { pending: 2 } },
+    ]);
+
+    // Pre-catch-up reconnect snapshot must not roll back the self lane.
+    client.receive({
+      type: 'state',
+      state: {
+        ...lobbyState(),
+        state: 'racing',
+        players: [player('p-1', { score: 1 }), player(ME, { score: 0 })],
+        problemSequence: SEQ,
+        raceStartedAt: 10_000,
+        serverNow: 11_000,
+      },
+      youAre: ME,
+    });
+    assert.equal(runner.racers.find((r) => r.id === 'player').score, 2);
+
+    client.receive({
+      type: 'catch-up-ack',
+      applied: 2, skipped: 0, gaps: [], rejected: null,
+      finalScore: 2, finishMs: null,
+    });
+    assert.equal(runner.racers.find((r) => r.id === 'player').score, 2);
+    assert.deepEqual(events.filter((e) => e.event === 'catchup-end'), [
+      { event: 'catchup-end', data: { rejected: null, gaps: [] } },
+    ]);
+
+    // Nothing left pending: a second drop/reopen sends no catch-up.
+    client.drop();
+    client.reopen();
+    assert.equal(client.catchUps().length, 1);
+  });
+
+  test('half-open live answers fold ahead of offline answers in exact submission order', () => {
+    const client = fakeRoomClient();
+    const runner = createRemoteRunner({ roomClient: client, initialState: lobbyState(), youAre: ME });
+    startRace(client, runner);
+
+    // Half-open live answers (0 and wrong + right at 1).
+    runner.submitAnswer('2');
+    runner.submitAnswer('99');
+    runner.submitAnswer('4');
+    const liveSent = [...client.answers()];
+    assert.equal(liveSent.length, 3);
+
+    // Drop detected; player answers problem 2 while offline.
+    client.drop();
+    runner.submitAnswer('6');
+
+    client.reopen();
+    assert.equal(client.catchUps().length, 1);
+    const { entries } = client.catchUps()[0];
+    assert.deepEqual(
+      entries.map(({ index, value }) => ({ index, value })),
+      [
+        { index: 0, value: '2' },
+        { index: 1, value: '99' },
+        { index: 1, value: '4' },
+        { index: 2, value: '6' },
+      ],
+    );
+    assert.equal(entries[0].seq, liveSent[0].seq);
+    assert.equal(entries[1].seq, liveSent[1].seq);
+    assert.equal(entries[2].seq, liveSent[2].seq);
+    assert.ok(entries[3].seq > entries[2].seq);
+  });
+
+  test('server advance echo prunes acknowledged live answers so only unacked ones catch up', () => {
+    const client = fakeRoomClient();
+    const runner = createRemoteRunner({ roomClient: client, initialState: lobbyState(), youAre: ME });
+    startRace(client, runner);
+
+    // Answer 0 succeeds and is echoed by the room; answer 1 goes into a half-open socket.
+    runner.submitAnswer('2');
+    client.receive({ type: 'advance', playerId: ME, score: 1, finishMs: null });
+    runner.submitAnswer('4');
+    const a1 = client.answers()[1];
+
+    client.drop();
+    client.reopen();
+
+    assert.equal(client.catchUps().length, 1);
+    assert.deepEqual(client.catchUps()[0].entries, [{ index: 1, value: '4', seq: a1.seq }]);
+  });
+
+  test('a clean reconnect after all live answers were echoed sends no catch-up batch', () => {
+    const client = fakeRoomClient();
+    const runner = createRemoteRunner({ roomClient: client, initialState: lobbyState(), youAre: ME });
+    startRace(client, runner);
+    const events = record(runner);
+
+    runner.submitAnswer('2');
+    client.receive({ type: 'advance', playerId: ME, score: 1, finishMs: null });
+    runner.submitAnswer('99');
+    const wrongSeq = client.answers()[1].seq;
+    client.receive({ type: 'wrong', playerId: ME, seq: wrongSeq });
+
+    client.drop();
+    client.reopen();
+
+    assert.equal(client.catchUps().length, 0);
+    assert.equal(events.filter((e) => e.event === 'catchup-start').length, 0);
+  });
+
+  test('a state snapshot prunes live answers already reflected in the server score', () => {
+    const client = fakeRoomClient();
+    const runner = createRemoteRunner({ roomClient: client, initialState: lobbyState(), youAre: ME });
+    startRace(client, runner);
+
+    runner.submitAnswer('99'); // wrong at 0
+    runner.submitAnswer('2');  // correct at 0
+    runner.submitAnswer('4');  // correct at 1
+    const a2 = client.answers()[2];
+
+    // Snapshot reports score 1 (problem 0 already accepted, problem 1 not yet).
+    client.receive({
+      type: 'state',
+      state: {
+        ...lobbyState(),
+        state: 'racing',
+        players: [player('p-1'), player(ME, { score: 1 })],
+        problemSequence: SEQ,
+        raceStartedAt: 10_000,
+        serverNow: 11_000,
+      },
+      youAre: ME,
+    });
+
+    client.drop();
+    client.reopen();
+
+    assert.equal(client.catchUps().length, 1);
+    assert.deepEqual(client.catchUps()[0].entries, [{ index: 1, value: '4', seq: a2.seq }]);
+  });
+
+  test('legacy wrong echo without seq acknowledges the earliest wrong pending entry', () => {
+    const client = fakeRoomClient();
+    const runner = createRemoteRunner({ roomClient: client, initialState: lobbyState(), youAre: ME });
+    startRace(client, runner);
+
+    runner.submitAnswer('99'); // wrong at 0 (acknowledged by legacy echo)
+    runner.submitAnswer('88'); // wrong at 0 (lost on half-open socket)
+    const secondWrongSeq = client.answers()[1].seq;
+
+    client.receive({ type: 'wrong', playerId: ME });
+
+    client.drop();
+    client.reopen();
+
+    assert.equal(client.catchUps().length, 1);
+    assert.deepEqual(client.catchUps()[0].entries, [{ index: 0, value: '88', seq: secondWrongSeq }]);
+  });
+
+  test('wrong answer on a half-open socket does not get stuck in the pending buffer after catch-up-ack', () => {
+    const client = fakeRoomClient();
+    const runner = createRemoteRunner({ roomClient: client, initialState: lobbyState(), youAre: ME });
+    startRace(client, runner);
+
+    runner.submitAnswer('99'); // wrong on half-open socket; no echo
+    client.drop();
+    client.reopen();
+    assert.equal(client.catchUps().length, 1);
+
+    client.receive({
+      type: 'catch-up-ack',
+      applied: 1, skipped: 0, gaps: [], rejected: null,
+      finalScore: 0, finishMs: null,
+    });
+
+    // Next drop/reopen must not re-send the already-acked wrong answer.
+    client.drop();
+    client.reopen();
+    assert.equal(client.catchUps().length, 1);
+  });
+
+  test('a second drop before catch-up-ack replays the folded half-open batch under the same batchId', () => {
+    const client = fakeRoomClient();
+    const runner = createRemoteRunner({ roomClient: client, initialState: lobbyState(), youAre: ME });
+    startRace(client, runner);
+
+    runner.submitAnswer('2'); // half-open live
+    client.drop();
+    runner.submitAnswer('4'); // offline
+    client.reopen();
+    assert.equal(client.catchUps().length, 1);
+
+    // Drop again before ack; replay must carry identical batchId and entries.
+    client.drop();
+    client.reopen();
+    assert.equal(client.catchUps().length, 2);
+    assert.equal(client.catchUps()[1].batchId, client.catchUps()[0].batchId);
+    assert.deepEqual(client.catchUps()[1].entries, client.catchUps()[0].entries);
+  });
+
+  test('finishing, quitting, rematching to lobby, self drop, and room expiry all clear pending live answers', () => {
+    // 1) finish broadcast
+    {
+      const client = fakeRoomClient();
+      const runner = createRemoteRunner({ roomClient: client, initialState: lobbyState(), youAre: ME });
+      startRace(client, runner);
+      runner.submitAnswer('2');
+      client.receive({
+        type: 'finish',
+        rankings: [
+          { id: 'p-1', score: SEQ.length, finishMs: 3000, dropped: false, dnf: false },
+          { id: ME, score: 1, finishMs: null, dropped: false, dnf: true },
+        ],
+      });
+      client.drop();
+      client.reopen();
+      assert.equal(client.catchUps().length, 0, 'finish clears pending live answers');
+    }
+
+    // 2) quit()
+    {
+      const client = fakeRoomClient();
+      const runner = createRemoteRunner({ roomClient: client, initialState: lobbyState(), youAre: ME });
+      startRace(client, runner);
+      runner.submitAnswer('2');
+      runner.quit();
+      client.drop();
+      client.reopen();
+      assert.equal(client.catchUps().length, 0, 'quit clears pending live answers');
+    }
+
+    // 3) private-room rematch back to lobby
+    {
+      const client = fakeRoomClient();
+      const runner = createRemoteRunner({ roomClient: client, initialState: lobbyState(), youAre: ME });
+      startRace(client, runner);
+      runner.submitAnswer('2');
+      client.receive({ type: 'state', state: lobbyState({ state: 'lobby' }), youAre: ME });
+      client.drop();
+      client.reopen();
+      assert.equal(client.catchUps().length, 0, 'lobby reset clears pending live answers');
+    }
+
+    // 4) self drop
+    {
+      const client = fakeRoomClient();
+      const runner = createRemoteRunner({ roomClient: client, initialState: lobbyState(), youAre: ME });
+      startRace(client, runner);
+      runner.submitAnswer('2');
+      client.receive({ type: 'drop', playerId: ME });
+      client.drop();
+      client.reopen();
+      assert.equal(client.catchUps().length, 0, 'self drop clears pending live answers');
+    }
+
+    // 5) room-expired
+    {
+      const client = fakeRoomClient();
+      const runner = createRemoteRunner({ roomClient: client, initialState: lobbyState(), youAre: ME });
+      startRace(client, runner);
+      runner.submitAnswer('2');
+      client.receive({ type: ROOM_EXPIRED_TYPE, reason: 'idle', roomId: 'a-b-c' });
+      client.drop();
+      client.reopen();
+      assert.equal(client.catchUps().length, 0, 'room-expired clears pending live answers');
+    }
+
+    // 6) new race epoch (rematch started while away)
+    {
+      const client = fakeRoomClient();
+      const runner = createRemoteRunner({ roomClient: client, initialState: lobbyState(), youAre: ME });
+      startRace(client, runner, 10_000);
+      runner.submitAnswer('2');
+      client.receive({
+        type: 'state',
+        state: {
+          ...lobbyState(),
+          state: 'racing',
+          problemSequence: SEQ,
+          raceStartedAt: 50_000,
+          serverNow: 50_000,
+        },
+        youAre: ME,
+      });
+      client.drop();
+      client.reopen();
+      assert.equal(client.catchUps().length, 0, 'new race epoch clears prior race pending answers');
+    }
+  });
+
+  test('combined half-open live and offline entries respect the 4x raceLength cap', () => {
+    const client = fakeRoomClient();
+    const runner = createRemoteRunner({ roomClient: client, initialState: lobbyState(), youAre: ME });
+    startRace(client, runner);
+
+    const cap = CATCHUP_MAX_ENTRIES_PER_PROBLEM * SEQ.length;
+    for (let i = 0; i < cap - 2; i++) runner.submitAnswer('99'); // half-open wrong
+    client.drop();
+    for (let i = 0; i < 10; i++) runner.submitAnswer('99'); // offline wrong past cap
+
+    client.reopen();
+    assert.equal(client.catchUps().length, 1);
+    assert.equal(client.catchUps()[0].entries.length, cap);
+  });
+
+  test('submissions while a catch-up batch is in flight are ignored and leave the batch immutable across replays', () => {
+    const client = fakeRoomClient();
+    const runner = createRemoteRunner({ roomClient: client, initialState: lobbyState(), youAre: ME });
+    startRace(client, runner);
+    const events = record(runner);
+
+    runner.submitAnswer('2'); // half-open live at index 0
+    const liveCountBefore = client.answers().length;
+    client.drop();
+    client.reopen();
+    assert.equal(client.catchUps().length, 1);
+    const firstBatch = client.catchUps()[0];
+    events.length = 0;
+
+    // Online submission while awaiting catch-up-ack must be ignored.
+    runner.submitAnswer('4');
+    assert.equal(client.answers().length, liveCountBefore);
+    assert.equal(runner.racers.find((r) => r.id === 'player').score, 1);
+    assert.equal(events.length, 0);
+
+    // Second drop before ack + offline submission must also be ignored and leave the batch immutable.
+    client.drop();
+    runner.submitAnswer('4');
+    assert.equal(runner.racers.find((r) => r.id === 'player').score, 1);
+    assert.equal(events.length, 0);
+
+    client.reopen();
+    assert.equal(client.catchUps().length, 2);
+    assert.equal(client.catchUps()[1].batchId, firstBatch.batchId);
+    assert.deepEqual(client.catchUps()[1].entries, firstBatch.entries);
+
+    events.length = 0;
+    client.receive({
+      type: 'catch-up-ack',
+      applied: 1, skipped: 0, gaps: [], rejected: null,
+      finalScore: 1, finishMs: null,
+    });
+    assert.equal(client.catchUps().length, 2, 'no follow-up batch sent');
+    assert.deepEqual(events, [{ event: 'catchup-end', data: { rejected: null, gaps: [] } }]);
+
+    // After catchup-end, normal live submissions resume at index 1.
+    runner.submitAnswer('4');
+    assert.equal(client.answers().length, liveCountBefore + 1);
+    assert.equal(client.answers().at(-1).index, 1);
+    assert.equal(client.answers().at(-1).value, '4');
+    assert.equal(runner.racers.find((r) => r.id === 'player').score, 2);
   });
 });
