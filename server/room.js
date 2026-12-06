@@ -1086,10 +1086,11 @@ export class RaceRoom extends Server {
   }
 
   /**
-   * Grade one reconnect catch-up batch: the answers a seat typed while its
-   * socket was down, sent as a single ordered message right after `hello`
-   * (the client holds them in a per-race outbox rather than the generic
-   * socket queue, so a long outage never outruns the 20/s limiter).
+   * Grade one reconnect catch-up batch: unacknowledged answers sent live on a
+   * half-open socket plus answers typed while the socket was down, sent as a
+   * single ordered message right after `hello` (the client holds them in a
+   * per-race buffer rather than the generic socket queue, so a long outage
+   * never outruns the 20/s limiter).
    *
    * Grading is positional, which places every answer against the problem it
    * was typed at:
@@ -1103,10 +1104,15 @@ export class RaceRoom extends Server {
    * retries at one index grade as successive attempts.
    *
    * Position alone cannot tell a resent wrong answer at the seat's current
-   * index from a fresh retry there, so exactly-once is the batch id's job: the
-   * client keeps one id per batch across resends, the seat records the id it
-   * last graded (persisted with the grading), and a batch carrying that id is
-   * answered with an ack from the seat's current position, grading nothing.
+   * index from a fresh retry there, so two mechanisms keep grading
+   * idempotent:
+   * - `batchId` deduplicates whole-batch replays (the client keeps one id per
+   *   batch across resends, the seat records the id it last graded, and a
+   *   repeat returns an ack from the seat's current position, grading nothing).
+   * - Optional `entry.seq` + `player.gradedWrongSeqs` deduplicate an
+   *   individual wrong answer already graded live on a half-open socket
+   *   against its replay inside the catch-up batch (or a stale live frame
+   *   arriving after catch-up), cleared on every score advance and race reset.
    */
   async handleCatchUp(connection, msg) {
     const player = this.playerFor(connection);

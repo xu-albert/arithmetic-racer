@@ -739,8 +739,9 @@ export function createRemoteRunner({ roomClient, initialState, youAre, onLocalQu
     },
     start() { /* no-op; server drives countdown */ },
     submitAnswer(raw) {
-      // The race is over: the room ignores answers past its own finish, so
-      // scoring one locally would only invent progress the server will deny.
+      // The race is over (the room ignores answers past its own finish), or a
+      // catch-up batch is in flight (ui.js pauses input until catch-up-ack,
+      // and the sent batch stays immutable across replays).
       if (raceSettled || outboxSent) return { correct: true };
       const me = racers.find((r) => r.id === PLAYER_ALIAS);
       const canScore = !!(me && !me.dropped && me.score < raceLength);
