@@ -550,3 +550,216 @@ describe("catch-up and active verification", () => {
     });
   });
 });
+
+describe("half-open WebSocket catch-up and duplicate delivery", () => {
+  it("duplicate delivery of a live-graded correct answer in catch-up is strictly idempotent", async () => {
+    const host = makeConn("host");
+    const guest = makeConn("guest");
+    const conns = [host, guest];
+    await withRoom(conns, async (room) => {
+      await join(room, host, "Host");
+      const guestRacerId = await join(room, guest, "Guest");
+      await startRace(room, host);
+      const seq = room.state.problemSequence;
+
+      // Live answer 0 reaches the room right before the socket drops (its echo
+      // is lost); answer 1 was lost on the half-open TCP socket.
+      await room.handleAnswer(guest, { type: "answer", value: String(seq[0].answer), index: 0, seq: 101 });
+      expect(room.playerFor(guest)).toMatchObject({ score: 1, attempts: 1, currentStreak: 1, longestStreak: 1 });
+
+      const guest2 = makeConn("guest-2");
+      conns.push(guest2);
+      await room.handleHello(guest2, { type: "hello", playerId: guestRacerId, handle: "Guest" });
+      await catchUp(room, guest2, [
+        { index: 0, value: String(seq[0].answer), seq: 101 }, // already graded live
+        { index: 1, value: String(seq[1].answer), seq: 102 }, // lost on half-open socket
+        { index: 2, value: String(seq[2].answer), seq: 103 }, // typed offline
+      ]);
+
+      const player = room.playerFor(guest2);
+      expect(player).toMatchObject({ score: 3, attempts: 3, currentStreak: 3, longestStreak: 3 });
+      expect(guest2.lastOf("catch-up-ack")).toMatchObject({
+        applied: 2, skipped: 1, gaps: [], rejected: null, finalScore: 3,
+      });
+    });
+  });
+
+  it("duplicate delivery of a live-graded wrong answer in catch-up does not double-count attempts (even across DO eviction)", async () => {
+    const host = makeConn("host");
+    const guest = makeConn("guest");
+    const conns = [host, guest];
+    await withRoom(conns, async (room) => {
+      await join(room, host, "Host");
+      const guestRacerId = await join(room, guest, "Guest");
+      await startRace(room, host);
+      const seq = room.state.problemSequence;
+
+      // Server grades live wrong answer at index 0 and echoes its seq; client
+      // never receives the echo before drop.
+      await room.handleAnswer(guest, { type: "answer", value: String(seq[0].answer + 1), index: 0, seq: 201 });
+      expect(guest.lastOf("wrong")).toMatchObject({ type: "wrong", seq: 201 });
+      expect(room.playerFor(guest)).toMatchObject({ score: 0, attempts: 1, currentStreak: 0 });
+
+      // Simulate DO eviction before reconnect so gradedWrongSeqs must survive persistence.
+      room.state = await room.ctx.storage.get("state");
+      const guest2 = makeConn("guest-2");
+      conns.push(guest2);
+      await room.handleHello(guest2, { type: "hello", playerId: guestRacerId, handle: "Guest" });
+
+      // Server-only gradedWrongSeqs must never appear on the wire.
+      for (const p of guest2.lastOf("state").state.players) {
+        expect(p).not.toHaveProperty("gradedWrongSeqs");
+      }
+
+      // Reconnect batch carries both the already-graded wrong answer (seq 201)
+      // and the subsequent offline correct answer (seq 202) at index 0.
+      await catchUp(room, guest2, [
+        { index: 0, value: String(seq[0].answer + 1), seq: 201 },
+        { index: 0, value: String(seq[0].answer), seq: 202 },
+      ]);
+
+      const player = room.playerFor(guest2);
+      expect(player).toMatchObject({ score: 1, attempts: 2, currentStreak: 1, longestStreak: 1 });
+      expect(player.gradedWrongSeqs).toEqual([]);
+      expect(guest2.lastOf("catch-up-ack")).toMatchObject({
+        applied: 1, skipped: 1, gaps: [], rejected: null, finalScore: 1,
+      });
+    });
+  });
+
+  it("delayed live answers from a stale socket arriving after catch-up neither double-advance nor falsely flag wrong", async () => {
+    const host = makeConn("host");
+    const guest = makeConn("guest");
+    const conns = [host, guest];
+    await withRoom(conns, async (room) => {
+      await join(room, host, "Host");
+      const guestRacerId = await join(room, guest, "Guest");
+      await startRace(room, host);
+      const seq = room.state.problemSequence;
+
+      // Force problem 1 to share the same answer as problem 0 so a bug would
+      // visibly double-advance rather than merely marking wrong.
+      seq[1] = { ...seq[0] };
+
+      const guest2 = makeConn("guest-2");
+      conns.push(guest2);
+      await room.handleHello(guest2, { type: "hello", playerId: guestRacerId, handle: "Guest" });
+
+      // Catch-up on the new socket grades index 0 (wrong 301, right 302) and
+      // a wrong attempt at index 1 (seq 303).
+      await catchUp(room, guest2, [
+        { index: 0, value: String(seq[0].answer + 1), seq: 301 },
+        { index: 0, value: String(seq[0].answer), seq: 302 },
+        { index: 1, value: String(seq[1].answer + 1), seq: 303 },
+      ]);
+      expect(room.playerFor(guest2)).toMatchObject({ score: 1, attempts: 3, currentStreak: 0 });
+      host.sent.length = 0;
+
+      // Delayed live frames from the old socket arrive after catch-up:
+      // - index 0 correct (302) must NOT double-advance problem 1 (even though answer matches!)
+      // - index 0 wrong (301) must NOT add an attempt or broadcast wrong
+      // - index 1 wrong (303) was already graded at score 1 and must NOT double-count
+      await room.handleAnswer(guest, { type: "answer", value: String(seq[0].answer), index: 0, seq: 302 });
+      await room.handleAnswer(guest, { type: "answer", value: String(seq[0].answer + 1), index: 0, seq: 301 });
+      await room.handleAnswer(guest, { type: "answer", value: String(seq[1].answer + 1), index: 1, seq: 303 });
+
+      expect(room.playerFor(guest2)).toMatchObject({ score: 1, attempts: 3, currentStreak: 0 });
+      expect(host.allOf("advance")).toHaveLength(0);
+      expect(host.allOf("wrong")).toHaveLength(0);
+    });
+  });
+
+  it("rejects catch-up entries carrying a malformed seq without grading", async () => {
+    const host = makeConn("host");
+    const guest = makeConn("guest");
+    await withRoom([host, guest], async (room) => {
+      await join(room, host, "Host");
+      await join(room, guest, "Guest");
+      await startRace(room, host);
+
+      await catchUp(room, guest, [{ index: 0, value: String(room.state.problemSequence[0].answer), seq: -1 }]);
+      expect(room.playerFor(guest)).toMatchObject({ score: 0, attempts: 0 });
+      expect(guest.lastOf("catch-up-ack")?.rejected).toBeTruthy();
+    });
+  });
+
+  it("rematch clears gradedWrongSeqs so a new race starts with a clean slate", async () => {
+    const host = makeConn("host");
+    const guest = makeConn("guest");
+    await withRoom([host, guest], async (room) => {
+      await join(room, host, "Host");
+      await join(room, guest, "Guest");
+      await startRace(room, host);
+      const seq = room.state.problemSequence;
+
+      await room.handleAnswer(guest, { type: "answer", value: String(seq[0].answer + 1), index: 0, seq: 401 });
+      expect(room.playerFor(guest).gradedWrongSeqs).toEqual([401]);
+
+      // Finish race and rematch.
+      room.state.raceStartedAt = Date.now() - 30000;
+      for (let i = 0; i < room.state.raceLength; i++) await answerCorrectly(room, host);
+      await room.handleQuit(guest);
+      expect(room.state.state).toBe("finished");
+
+      await room.handleRematch(host);
+      expect(room.playerFor(guest).gradedWrongSeqs).toEqual([]);
+    });
+  });
+
+  it("legacy live wrong answers without seq still omit seq on the wire", async () => {
+    const host = makeConn("host");
+    const guest = makeConn("guest");
+    await withRoom([host, guest], async (room) => {
+      await join(room, host, "Host");
+      await join(room, guest, "Guest");
+      await startRace(room, host);
+      const seq = room.state.problemSequence;
+
+      await room.handleAnswer(guest, { type: "answer", value: String(seq[0].answer + 1) });
+      const wrong = guest.lastOf("wrong");
+      expect(wrong).toEqual({ type: "wrong", playerId: room.playerFor(guest).id });
+      expect(wrong).not.toHaveProperty("seq");
+    });
+  });
+
+  it("half-open duplicate live + catch-up works identically in Quick Match (PublicRaceRoom)", async () => {
+    const alice = makeConn("alice");
+    const bob = makeConn("bob");
+    const conns = [alice, bob];
+    const stub = env.PublicRaceRoom.get(env.PublicRaceRoom.idFromName("m-ho-" + crypto.randomUUID()));
+    await runInDurableObject(stub, async (room) => {
+      if (!room.state) await room.onStart();
+      room.getConnections = () => connectionIterator(conns);
+      room.broadcast = (s) => { for (const c of conns) c.send(s); };
+      room.releaseLobby = async () => {};
+
+      const aliceRacerId = await join(room, alice, "Alice");
+      await join(room, bob, "Bob");
+      await room.runAutoStart();
+      await runCountdown(room);
+      expect(room.state.state).toBe("racing");
+      const seq = room.state.problemSequence;
+
+      // Live answer 0 (correct) and live wrong at index 1 reached the room before drop.
+      await room.handleAnswer(alice, { type: "answer", value: String(seq[0].answer), index: 0, seq: 501 });
+      await room.handleAnswer(alice, { type: "answer", value: String(seq[1].answer + 1), index: 1, seq: 502 });
+
+      const alice2 = makeConn("alice-2");
+      conns.push(alice2);
+      await room.handleHello(alice2, { type: "hello", playerId: aliceRacerId, handle: "Alice" });
+      await catchUp(room, alice2, [
+        { index: 0, value: String(seq[0].answer), seq: 501 },     // duplicate correct -> skip
+        { index: 1, value: String(seq[1].answer + 1), seq: 502 }, // duplicate wrong -> skip
+        { index: 1, value: String(seq[1].answer), seq: 503 },     // lost half-open -> grade
+        { index: 2, value: String(seq[2].answer), seq: 504 },     // offline -> grade
+      ]);
+
+      expect(room.playerFor(alice2)).toMatchObject({
+        score: 3, attempts: 4, currentStreak: 2, longestStreak: 2,
+      });
+      expect(alice2.lastOf("catch-up-ack")).toMatchObject({
+        applied: 2, skipped: 2, gaps: [], rejected: null, finalScore: 3,
+      });
+    });
+  });
+});

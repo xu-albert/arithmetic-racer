@@ -354,7 +354,11 @@ describe('submitAnswer — optimistic local scoring', () => {
     const events = record(runner);
     const result = runner.submitAnswer(' 2 ');
     assert.deepEqual(result, { correct: true });
-    assert.deepEqual(client.sent, [{ type: 'answer', value: ' 2 ' }]);
+    assert.equal(client.sent.length, 1);
+    assert.equal(client.sent[0].type, 'answer');
+    assert.equal(client.sent[0].value, ' 2 ');
+    assert.equal(client.sent[0].index, 0);
+    assert.ok(Number.isSafeInteger(client.sent[0].seq) && client.sent[0].seq > 0);
     assert.deepEqual(events, [
       { event: 'advance', data: { laneId: 'player', score: 1, finishMs: null } },
       { event: 'problem', data: { problem: SEQ[1] } },
@@ -367,7 +371,11 @@ describe('submitAnswer — optimistic local scoring', () => {
     startRace(client);
     const events = record(runner);
     assert.deepEqual(runner.submitAnswer('99'), { correct: false });
-    assert.deepEqual(client.sent, [{ type: 'answer', value: '99' }]);
+    assert.equal(client.sent.length, 1);
+    assert.equal(client.sent[0].type, 'answer');
+    assert.equal(client.sent[0].value, '99');
+    assert.equal(client.sent[0].index, 0);
+    assert.ok(Number.isSafeInteger(client.sent[0].seq) && client.sent[0].seq > 0);
     assert.deepEqual(events, [{ event: 'wrong', data: { laneId: 'player' } }]);
   });
 
