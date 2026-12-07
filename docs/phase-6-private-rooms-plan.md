@@ -14,7 +14,7 @@ Private rooms run on Cloudflare Workers + Durable Objects via PartyServer (see [
   - One hibernating Durable Object per private room, persisting state in `ctx.storage`.
   - Coalesces all room timers (countdown, race deadline, reconnect grace, empty-room cleanup, idle winddown, captcha deadline, result outbox retries) onto the single DO `alarm()` slot via `scheduleNextAlarm()`.
   - `PublicRaceRoom` (`server/public-room.js`) extends `RaceRoom` for public Quick Match.
-- **Shared pure ES modules:** `public/src/game.js`, `public/src/handles.js`, `public/src/room-config-rules.js`, `public/src/room-expiry.js`, and `public/src/catch-up-rules.js` have no browser dependencies and are imported directly by both the client and the Worker/DO.
+- **Shared pure ES modules:** `public/src/game.js`, `public/src/handles.js`, `public/src/room-config-rules.js`, `public/src/room-expiry.js`, `public/src/catch-up-rules.js`, and `public/src/protocol.js` have no browser dependencies and are imported directly by both the client and the Worker/DO.
 - **Frontend room stack (`public/`):**
   - `public/main.js` handles `?room=<slug>` routing and wires room creation.
   - `public/src/identity.js` manages the browser's `localStorage` identities (`racerId`, `deviceId`, and guest handles).
