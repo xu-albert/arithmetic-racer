@@ -127,3 +127,66 @@ describe('the name the room client offers and keeps', () => {
     assert.equal(localStorage.getItem('racerHandle'), 'JollyHeron');
   });
 });
+
+describe('protocol version handshake and mismatch stop-reconnect', () => {
+  beforeEach(() => {
+    sockets.length = 0;
+    installBrowser();
+  });
+
+  test('hello announces the shared PROTOCOL_VERSION integer', async () => {
+    const { PROTOCOL_VERSION } = await import('./protocol.js');
+    const { ws } = openClient();
+    ws.opened();
+    assert.equal(ws.sent[0].type, 'hello');
+    assert.equal(ws.sent[0].protocolVersion, PROTOCOL_VERSION);
+  });
+
+  test('PROTOCOL_MISMATCH error closes the socket once and blocks reconnects and bfcache reopen', async () => {
+    const { PROTOCOL_VERSION, PROTOCOL_MISMATCH_CODE } = await import('./protocol.js');
+    const { client, ws, fire } = openClient();
+    const seen = [];
+    client.on((m) => seen.push(m));
+
+    ws.push({
+      type: 'error',
+      code: PROTOCOL_MISMATCH_CODE,
+      message: 'Update available — please reload to continue.',
+      protocolVersion: PROTOCOL_VERSION + 1,
+      minProtocolVersion: PROTOCOL_VERSION + 1,
+    });
+    // Follow-up frame after mismatch is dropped.
+    ws.push({ type: 'state', state: {} });
+
+    assert.equal(ws.closes, 1);
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].code, PROTOCOL_MISMATCH_CODE);
+
+    client.reconnect();
+    fire('pagehide', true);
+    fire('pageshow', true);
+    assert.equal(ws.reconnects, 0, 'never reconnect-loops after a protocol mismatch');
+  });
+
+  test('state frame advertising a higher minProtocolVersion closes the socket immediately', async () => {
+    const { PROTOCOL_VERSION } = await import('./protocol.js');
+    const { client, ws } = openClient();
+    const seen = [];
+    client.on((m) => seen.push(m));
+
+    ws.push({
+      type: 'state',
+      protocolVersion: PROTOCOL_VERSION + 1,
+      minProtocolVersion: PROTOCOL_VERSION + 1,
+      state: { state: 'lobby', players: [] },
+      youAre: null,
+    });
+    ws.opened();
+
+    assert.equal(ws.closes, 1);
+    assert.equal(seen.length, 1);
+    assert.equal(ws.sent.length, 0, 'does not send hello on a mismatched socket');
+    client.reconnect();
+    assert.equal(ws.reconnects, 0);
+  });
+});

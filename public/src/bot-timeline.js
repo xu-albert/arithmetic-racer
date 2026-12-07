@@ -28,3 +28,15 @@ export function scoreBotAt(timeline, elapsedMs) {
   while (s < timeline.length && timeline[s] <= elapsedMs) s++;
   return s;
 }
+
+/**
+ * Return a copy of `timeline` truncated to completions at or before
+ * `raceEndOffsetMs`. Drops any tick past the authoritative race end so a
+ * client ticker that overshot during a disconnect can never credit a practice
+ * bot with a finish after the race ended.
+ */
+export function truncateBotTimeline(timeline, raceEndOffsetMs) {
+  if (!Array.isArray(timeline) || !Number.isFinite(raceEndOffsetMs)) return timeline;
+  const end = Math.max(0, raceEndOffsetMs);
+  return timeline.filter((t) => t <= end);
+}

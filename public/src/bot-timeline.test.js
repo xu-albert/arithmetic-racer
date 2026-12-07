@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { computeBotTimelines, scoreBotAt } from './bot-timeline.js';
+import { computeBotTimelines, scoreBotAt, truncateBotTimeline } from './bot-timeline.js';
 
 test('deterministic — same seed/tiers/difficulty produces same timelines', () => {
   const a = computeBotTimelines({ botSeed: 12345, botTiers: ['slow', 'medium', 'fast'], difficulty: 'medium', raceLength: 10 });
@@ -40,4 +40,22 @@ test('scoreBotAt counts ticks at or before the elapsed time', () => {
 test('empty botTiers returns empty array', () => {
   const tl = computeBotTimelines({ botSeed: 1, botTiers: [], difficulty: 'medium', raceLength: 10 });
   assert.deepEqual(tl, []);
+});
+
+test('truncateBotTimeline drops ticks past raceEndOffsetMs and keeps exact boundary', () => {
+  const tl = [1000, 2000, 3000];
+  assert.deepEqual(truncateBotTimeline(tl, 2100), [1000, 2000]);
+  assert.deepEqual(truncateBotTimeline(tl, 2000), [1000, 2000]);
+  assert.deepEqual(truncateBotTimeline(tl, 3000), [1000, 2000, 3000]);
+  assert.deepEqual(truncateBotTimeline(tl, 0), []);
+  assert.deepEqual(truncateBotTimeline(tl, -50), []);
+  // Does not mutate the original timeline array.
+  assert.deepEqual(tl, [1000, 2000, 3000]);
+});
+
+test('truncateBotTimeline leaves timeline untouched when raceEndOffsetMs is non-finite', () => {
+  const tl = [1000, 2000];
+  assert.equal(truncateBotTimeline(tl, null), tl);
+  assert.equal(truncateBotTimeline(tl, undefined), tl);
+  assert.equal(truncateBotTimeline(tl, Number.NaN), tl);
 });

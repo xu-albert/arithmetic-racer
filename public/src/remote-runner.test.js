@@ -820,6 +820,174 @@ describe('bot timelines (Quick Match)', () => {
     runner.stop();
   });
 
+  test('disconnect during race + finished snapshot raceEndOffsetMs truncates an overshot bot timeline even without botRows', () => {
+    // Client disconnects mid-race; its local requestAnimationFrame ticker keeps
+    // advancing bot-1 past its 3000ms finish line while the room ended the race
+    // at 2100ms. Reconnecting into a finished snapshot carrying raceEndOffsetMs
+    // truncates bot-1 back to score 2 / DNF so it never prints as a finisher.
+    mock.timers.enable({ apis: ['Date'], now: 10_000 });
+    const client = fakeRoomClient();
+    const runner = createRemoteRunner({
+      roomClient: client,
+      initialState: botState({ state: 'racing', problemSequence: SEQ, raceStartedAt: 10_000, botTimelines: TIMELINE }),
+      youAre: ME,
+    });
+    const events = record(runner);
+    mock.timers.setTime(13_500);
+    flushFrame();
+    const bot = runner.racers.find((r) => r.id === 'bot-1');
+    assert.equal(bot.score, 3);
+    assert.equal(bot.finishMs, 3_000, 'local ticker overshot the real race end');
+
+    client.receive({
+      type: 'state',
+      state: botState({
+        state: 'finished',
+        raceEndOffsetMs: 2_100,
+        botTimelines: TIMELINE,
+        players: [player('p-1'), player(ME, { score: SEQ.length, finishMs: 2_100 })],
+        lastRace: { raceLength: SEQ.length, raceEndOffsetMs: 2_100 },
+      }),
+    });
+
+    assert.equal(frames.size, 0, 'bot ticker cancelled');
+    assert.deepEqual(
+      { score: bot.score, finishMs: bot.finishMs, dnf: bot.dnf },
+      { score: 2, finishMs: null, dnf: true },
+    );
+    assert.deepEqual(events.at(-2), { event: 'advance', data: { laneId: 'bot-1', score: 2, finishMs: null } });
+    const settled = events.at(-1);
+    assert.equal(settled.event, 'finish');
+    const botRanking = settled.data.rankings.find((r) => r.id === 'bot-1');
+    assert.equal(botRanking.finishMs, null);
+    assert.equal(botRanking.dnf, true);
+    assert.deepEqual(settled.data.rankings.map((r) => r.id), ['player', 'p-1', 'bot-1']);
+    runner.stop();
+  });
+
+  test('raceEndOffsetMs keeps bots finishing at/before the offset and truncates only those past it', () => {
+    mock.timers.enable({ apis: ['Date'], now: 10_000 });
+    const client = fakeRoomClient();
+    const timelines = [
+      [500, 1_000, 1_800], // finished before race end (2100)
+      [700, 1_400, 2_100], // finished at exact race end (2100)
+      [1_000, 2_000, 3_000], // overshot during disconnect
+    ];
+    const runner = createRemoteRunner({
+      roomClient: client,
+      initialState: botState({
+        state: 'racing',
+        problemSequence: SEQ,
+        raceStartedAt: 10_000,
+        botTimelines: timelines,
+        players: [
+          player(ME),
+          player('bot-1', { isBot: true, tier: 'fast' }),
+          player('bot-2', { isBot: true, tier: 'medium' }),
+          player('bot-3', { isBot: true, tier: 'slow' }),
+        ],
+      }),
+      youAre: ME,
+    });
+    const events = record(runner);
+    mock.timers.setTime(15_000);
+    flushFrame();
+    assert.equal(runner.racers.find((r) => r.id === 'bot-3').finishMs, 3_000);
+
+    client.receive({
+      type: 'state',
+      state: botState({
+        state: 'finished',
+        raceEndOffsetMs: 2_100,
+        botTimelines: timelines,
+        players: [player(ME, { score: SEQ.length, finishMs: 2_100 })],
+      }),
+    });
+
+    const b1 = runner.racers.find((r) => r.id === 'bot-1');
+    const b2 = runner.racers.find((r) => r.id === 'bot-2');
+    const b3 = runner.racers.find((r) => r.id === 'bot-3');
+    assert.deepEqual({ score: b1.score, finishMs: b1.finishMs, dnf: b1.dnf }, { score: 3, finishMs: 1_800, dnf: false });
+    assert.deepEqual({ score: b2.score, finishMs: b2.finishMs, dnf: b2.dnf }, { score: 3, finishMs: 2_100, dnf: false });
+    assert.deepEqual({ score: b3.score, finishMs: b3.finishMs, dnf: b3.dnf }, { score: 2, finishMs: null, dnf: true });
+    const settled = events.at(-1);
+    assert.equal(settled.event, 'finish');
+    assert.deepEqual(settled.data.rankings.map((r) => r.id), ['bot-1', 'player', 'bot-2', 'bot-3']);
+    runner.stop();
+  });
+
+  test('a countdown disconnect into a finished snapshot evaluates bots from snapshot botTimelines truncated at raceEndOffsetMs', () => {
+    mock.timers.enable({ apis: ['Date'], now: 10_000 });
+    const client = fakeRoomClient();
+    const runner = createRemoteRunner({
+      roomClient: client,
+      initialState: botState({ state: 'countdown', countdownN: 2, problemSequence: SEQ }),
+      youAre: ME,
+    });
+    const events = record(runner);
+
+    client.receive({
+      type: 'state',
+      state: botState({
+        state: 'finished',
+        raceStartedAt: 10_000,
+        raceEndOffsetMs: 2_100,
+        botTimelines: TIMELINE,
+        players: [player('p-1', { score: SEQ.length, finishMs: 2_100 }), player(ME, { score: 0, dnf: true })],
+      }),
+    });
+
+    const bot = runner.racers.find((r) => r.id === 'bot-1');
+    assert.deepEqual({ score: bot.score, finishMs: bot.finishMs, dnf: bot.dnf }, { score: 2, finishMs: null, dnf: true });
+    assert.equal(events.at(-1).event, 'finish');
+    assert.equal(frames.size, 0);
+    runner.stop();
+  });
+
+  test('a late bot-timelines push after finish cannot restart the bot ticker', () => {
+    mock.timers.enable({ apis: ['Date'], now: 10_000 });
+    const client = fakeRoomClient();
+    const runner = createRemoteRunner({ roomClient: client, initialState: botState(), youAre: ME });
+    startRace(client, 10_000);
+    client.receive({
+      type: 'finish',
+      raceEndOffsetMs: 2_100,
+      rankings: [
+        { id: ME, score: 3, finishMs: 2_100, dropped: false, dnf: false },
+        { id: 'p-1', score: 1, finishMs: null, dropped: false, dnf: true },
+        { id: 'bot-1', score: 2, finishMs: null, dropped: false, dnf: true },
+      ],
+    });
+    client.receive({ type: 'bot-timelines', botTimelines: TIMELINE, raceStartedAt: 10_000 });
+    assert.equal(frames.size, 0);
+    runner.stop();
+  });
+
+  test('a protocol mismatch message cancels the bot ticker and emits no runner events', () => {
+    mock.timers.enable({ apis: ['Date'], now: 10_000 });
+    const client = fakeRoomClient();
+    const runner = createRemoteRunner({
+      roomClient: client,
+      initialState: botState({ state: 'racing', problemSequence: SEQ, raceStartedAt: 10_000, botTimelines: TIMELINE }),
+      youAre: ME,
+    });
+    const events = record(runner);
+    events.length = 0;
+    assert.equal(frames.size, 1);
+
+    client.receive({
+      type: 'error',
+      code: 'PROTOCOL_MISMATCH',
+      message: 'Update available — please reload to continue.',
+      protocolVersion: 99,
+      minProtocolVersion: 99,
+    });
+
+    assert.equal(frames.size, 0, 'bot ticker cancelled on protocol mismatch');
+    assert.deepEqual(events, []);
+    runner.stop();
+  });
+
   test('a second snapshot does not restart a loop that is already running', () => {
     mock.timers.enable({ apis: ['Date'], now: 10_000 });
     const client = fakeRoomClient();
