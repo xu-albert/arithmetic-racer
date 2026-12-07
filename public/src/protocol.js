@@ -80,12 +80,8 @@ export function checkServerProtocolMessage(msg, clientVersion = PROTOCOL_VERSION
   }
 
   if (msg.type === 'state' || msg.type === 'hello-ack') {
-    const serverVersion = Number.isInteger(msg.protocolVersion)
-      ? msg.protocolVersion
-      : (Number.isInteger(msg.state?.protocolVersion) ? msg.state.protocolVersion : null);
-    const minServerVersion = Number.isInteger(msg.minProtocolVersion)
-      ? msg.minProtocolVersion
-      : (Number.isInteger(msg.state?.minProtocolVersion) ? msg.state.minProtocolVersion : null);
+    const serverVersion = Number.isInteger(msg.protocolVersion) ? msg.protocolVersion : null;
+    const minServerVersion = Number.isInteger(msg.minProtocolVersion) ? msg.minProtocolVersion : null;
 
     if (minServerVersion != null && clientVersion < minServerVersion) {
       return { mismatch: true, serverVersion, minServerVersion, message: null };

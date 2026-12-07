@@ -30,22 +30,9 @@ function fakeEl(tag = 'div') {
   return el;
 }
 
-function fakeDoc({ preExisting = false } = {}) {
+function fakeDoc() {
   const byId = new Map();
   const body = fakeEl('body');
-  if (preExisting) {
-    const banner = fakeEl('div');
-    banner.id = 'update-banner';
-    banner.classList.add('hidden');
-    const msg = fakeEl('span');
-    msg.id = 'update-banner-message';
-    const btn = fakeEl('button');
-    btn.id = 'update-banner-reload';
-    banner.append(msg, btn);
-    byId.set('update-banner', banner);
-    byId.set('update-banner-message', msg);
-    byId.set('update-banner-reload', btn);
-  }
   return {
     body,
     getElementById: (id) => byId.get(id) ?? null,
@@ -63,32 +50,32 @@ function fakeDoc({ preExisting = false } = {}) {
 }
 
 describe('showStaleClientBanner', () => {
-  test('reveals pre-existing #update-banner, sets default message, and reloads on button click', () => {
-    const doc = fakeDoc({ preExisting: true });
+  test('mounts #update-banner on document.body with default message, focuses Reload, and reloads on click', () => {
+    const doc = fakeDoc();
     let reloads = 0;
     const banner = showStaleClientBanner({ doc, reload: () => reloads++ });
 
-    assert.equal(banner.classList.contains('hidden'), false);
+    assert.equal(doc.body.children.length, 1);
+    assert.equal(banner.getAttribute('role'), 'alert');
+    assert.equal(banner.getAttribute('aria-live'), 'assertive');
     assert.equal(doc.getElementById('update-banner-message').textContent, DEFAULT_STALE_CLIENT_MESSAGE);
     const btn = doc.getElementById('update-banner-reload');
+    assert.equal(btn.textContent, 'Reload');
     assert.equal(btn.focused, 1);
 
     btn.dispatch('click');
     assert.equal(reloads, 1);
   });
 
-  test('mounts #update-banner on document.body when absent and honors a custom server message', () => {
-    const doc = fakeDoc({ preExisting: false });
+  test('honors a custom server message', () => {
+    const doc = fakeDoc();
     let reloads = 0;
-    const banner = showStaleClientBanner({
+    showStaleClientBanner({
       doc,
       message: 'New version deployed — please reload.',
       reload: () => reloads++,
     });
 
-    assert.equal(doc.body.children.length, 1);
-    assert.equal(banner.getAttribute('role'), 'alert');
-    assert.equal(banner.getAttribute('aria-live'), 'assertive');
     assert.equal(doc.getElementById('update-banner-message').textContent, 'New version deployed — please reload.');
 
     doc.getElementById('update-banner-reload').dispatch('click');
@@ -96,12 +83,13 @@ describe('showStaleClientBanner', () => {
   });
 
   test('repeated calls are idempotent and never stack duplicate reload listeners', () => {
-    const doc = fakeDoc({ preExisting: false });
+    const doc = fakeDoc();
     let reloads = 0;
     showStaleClientBanner({ doc, reload: () => reloads++ });
-    showStaleClientBanner({ doc, reload: () => reloads++ });
+    showStaleClientBanner({ doc, message: 'Please reload now.', reload: () => reloads++ });
 
     assert.equal(doc.body.children.length, 1);
+    assert.equal(doc.getElementById('update-banner-message').textContent, 'Please reload now.');
     doc.getElementById('update-banner-reload').dispatch('click');
     assert.equal(reloads, 1);
   });

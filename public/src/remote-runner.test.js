@@ -843,7 +843,6 @@ describe('bot timelines (Quick Match)', () => {
       type: 'state',
       state: botState({
         state: 'finished',
-        raceEndOffsetMs: 2_100,
         botTimelines: TIMELINE,
         players: [player('p-1'), player(ME, { score: SEQ.length, finishMs: 2_100 })],
         lastRace: { raceLength: SEQ.length, raceEndOffsetMs: 2_100 },
@@ -898,9 +897,9 @@ describe('bot timelines (Quick Match)', () => {
       type: 'state',
       state: botState({
         state: 'finished',
-        raceEndOffsetMs: 2_100,
         botTimelines: timelines,
         players: [player(ME, { score: SEQ.length, finishMs: 2_100 })],
+        lastRace: { raceLength: SEQ.length, raceEndOffsetMs: 2_100 },
       }),
     });
 
@@ -931,9 +930,9 @@ describe('bot timelines (Quick Match)', () => {
       state: botState({
         state: 'finished',
         raceStartedAt: 10_000,
-        raceEndOffsetMs: 2_100,
         botTimelines: TIMELINE,
         players: [player('p-1', { score: SEQ.length, finishMs: 2_100 }), player(ME, { score: 0, dnf: true })],
+        lastRace: { raceLength: SEQ.length, raceEndOffsetMs: 2_100 },
       }),
     });
 
@@ -951,7 +950,6 @@ describe('bot timelines (Quick Match)', () => {
     startRace(client, 10_000);
     client.receive({
       type: 'finish',
-      raceEndOffsetMs: 2_100,
       rankings: [
         { id: ME, score: 3, finishMs: 2_100, dropped: false, dnf: false },
         { id: 'p-1', score: 1, finishMs: null, dropped: false, dnf: true },

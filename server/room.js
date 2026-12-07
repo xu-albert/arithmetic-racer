@@ -190,10 +190,6 @@ export function freshState(id) {
     players: [],
     problemSequence: [],
     raceStartedAt: null,
-    // Authoritative ms offset from raceStartedAt at which the last race ended,
-    // or null until finishRace(). Included on finished snapshots so reconnecting
-    // clients can truncate local practice-bot timelines at the exact race end.
-    raceEndOffsetMs: null,
     // When the post-first-finisher grace expires, or null until somebody
     // finishes. Armed by armRaceGrace(); enforced through raceDeadlineAt().
     graceDeadline: null,
@@ -281,7 +277,6 @@ export function resetForRace(state) {
   }
   state.problemSequence = [];
   state.raceStartedAt = null;
-  state.raceEndOffsetMs = null;
   state.graceDeadline = null;
   state.countdownN = null;
   state.countdownAt = null;
@@ -1355,21 +1350,17 @@ export class RaceRoom extends Server {
 
   async finishRace() {
     if (this.state.state === 'finished') return;
-    const now = Date.now();
-    const raceEnd = this.state.raceStartedAt != null ? Math.max(0, now - this.state.raceStartedAt) : null;
     for (const p of this.state.players) {
       if (!p.dropped && p.finishMs == null) p.dnf = true;
     }
     this.state.state = 'finished';
     this.state.graceDeadline = null;
-    this.state.raceEndOffsetMs = raceEnd;
     // Pin what this race was, before the host is free to reconfigure for the
     // next one. Taken before the `finish` broadcast, so nothing a client sends
     // in reply to it can reach the room first.
     this.state.lastRace = {
       difficulty: this.state.difficulty,
       raceLength: this.state.raceLength,
-      ...(raceEnd != null && { raceEndOffsetMs: raceEnd }),
       humanRows: finalHumanRows(this.state.players),
     };
     // Not a succession point: every live transition (reconnect, fresh join,
@@ -1379,13 +1370,9 @@ export class RaceRoom extends Server {
     // live host, and the finish broadcast below carries the flag to clients.
     this.ensureLiveCreator();
     const rankings = rankPlayers(this.state.players);
-    this.broadcast(JSON.stringify({
-      type: 'finish',
-      rankings: rankings.map(publicPlayer),
-      ...(raceEnd != null && { raceEndOffsetMs: raceEnd }),
-    }));
+    this.broadcast(JSON.stringify({ type: 'finish', rankings: rankings.map(publicPlayer) }));
 
-    await this.persistRaceResults(now);
+    await this.persistRaceResults(Date.now());
   }
 
   /**

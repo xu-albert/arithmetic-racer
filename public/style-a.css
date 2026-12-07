@@ -1319,9 +1319,6 @@ button:disabled {
   font-size: 0.95rem;
   text-align: center;
 }
-.update-banner.hidden {
-  display: none !important;
-}
 .update-banner__message {
   line-height: 1.35;
 }

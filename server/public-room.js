@@ -366,7 +366,6 @@ export class PublicRaceRoom extends RaceRoom {
 
     this.state.state = 'finished';
     this.state.graceDeadline = null;
-    this.state.raceEndOffsetMs = raceEnd;
     // Quick Match is single-shot: bound how long finished room state can sit in
     // storage even if idle sockets never disconnect (and players.length > 0).
     this.state.postFinishCleanupAt = now + POST_FINISH_CLEANUP_MS;
@@ -393,11 +392,7 @@ export class PublicRaceRoom extends RaceRoom {
     // Mirror the base RaceRoom: strip identity (deviceId/userId, and the
     // racerId reconnect secret) plus server-only counters before the rankings
     // reach the other players in the room.
-    this.broadcast(JSON.stringify({
-      type: 'finish',
-      rankings: rankings.map(publicPlayer),
-      raceEndOffsetMs: raceEnd,
-    }));
+    this.broadcast(JSON.stringify({ type: 'finish', rankings: rankings.map(publicPlayer) }));
 
     // Queue this race's rows into the durable outbox now, while the full
     // roster is still present — the bots and departed seats are stripped

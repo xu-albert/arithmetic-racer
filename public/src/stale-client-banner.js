@@ -1,8 +1,8 @@
 // Non-jarring reload banner shown when the room server reports an incompatible
 // protocol version (stale browser tab across a breaking deploy).
 //
-// Reuses `#update-banner` from index.html when present, or mounts one on
-// `document.body` so it works identically across every screen and in tests.
+// Mounts `#update-banner` on `document.body` so it works identically across
+// every screen and in tests.
 
 export const DEFAULT_STALE_CLIENT_MESSAGE = 'Update available — please reload to continue.';
 
@@ -62,7 +62,6 @@ export function showStaleClientBanner({
     }
   }
 
-  banner.classList.remove('hidden');
   btn?.focus?.({ preventScroll: true });
   return banner;
 }

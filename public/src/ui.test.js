@@ -892,7 +892,6 @@ describe('results screen with Quick Match race-end offset bot truncation', () =>
       state: {
         ...state,
         state: 'finished',
-        raceEndOffsetMs: 2_100,
         players: [player(ME, { score: 3, finishMs: 2_100 })],
         lastRace: { raceLength: 3, raceEndOffsetMs: 2_100 },
       },

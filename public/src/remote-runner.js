@@ -419,7 +419,7 @@ export function createRemoteRunner({ roomClient, initialState, youAre, onLocalQu
   }
 
   function readRaceEndOffsetMs(state) {
-    const v = state?.raceEndOffsetMs ?? state?.lastRace?.raceEndOffsetMs;
+    const v = state?.lastRace?.raceEndOffsetMs;
     return Number.isFinite(v) && v >= 0 ? v : null;
   }
 
@@ -753,9 +753,6 @@ export function createRemoteRunner({ roomClient, initialState, youAre, onLocalQu
         break;
       }
       case 'finish': {
-        if (Number.isFinite(msg.raceEndOffsetMs) && msg.raceEndOffsetMs >= 0 && botTimelines) {
-          botTimelines = botTimelines.map((tl) => truncateBotTimeline(tl, msg.raceEndOffsetMs));
-        }
         // Sync ranking-relevant fields from server payload.
         for (const sp of msg.rankings) {
           const r = findRacer(sp.id);

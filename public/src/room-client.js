@@ -9,7 +9,6 @@ import { PROTOCOL_VERSION, checkServerProtocolMessage } from './protocol.js';
  * @param {string} [opts.difficulty]  - included in hello for public mode
  * @param {string} [opts.deviceId]    - included in hello for public mode
  * @param {string} [opts.admissionPass] - short-lived server-issued room pass
- * @param {number} [opts.protocolVersion] - wire protocol version announced on hello
  * @param {EventTarget} [opts.page] - where pagehide/pageshow fire; the window
  */
 export function createRoomClient({
@@ -18,7 +17,6 @@ export function createRoomClient({
   difficulty,
   deviceId,
   admissionPass,
-  protocolVersion = PROTOCOL_VERSION,
   page = globalThis,
 } = {}) {
   const party = mode === 'public' ? 'public-race-room' : 'race-room';
@@ -60,7 +58,7 @@ export function createRoomClient({
     if (protocolMismatched || closedByCaller) return;
     const helloMsg = {
       type: 'hello',
-      protocolVersion,
+      protocolVersion: PROTOCOL_VERSION,
       // The racerId doubles as the reconnect credential: presenting it is what
       // proves this browser owns its seat in the room. Client → server only.
       playerId: getOrCreateRacerId(),
@@ -81,7 +79,7 @@ export function createRoomClient({
     let msg;
     try { msg = JSON.parse(e.data); } catch { return; }
     if (protocolMismatched) return;
-    const proto = checkServerProtocolMessage(msg, protocolVersion);
+    const proto = checkServerProtocolMessage(msg);
     if (proto.mismatch) {
       protocolMismatched = true;
       closeSocket();
