@@ -1295,6 +1295,39 @@ button:disabled {
   color: #fff;
 }
 
+/* stale-client protocol mismatch reload banner */
+.update-banner {
+  position: fixed;
+  top: calc(1rem + env(safe-area-inset-top, 0px));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 40;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.75rem 1rem;
+  max-width: min(36rem, calc(100vw - 2rem));
+  width: max-content;
+  padding: 0.8rem 1.15rem;
+  background: var(--card);
+  color: var(--navy);
+  border: 2px solid var(--yellow);
+  border-radius: 12px;
+  box-shadow: var(--card-shadow-lift);
+  font-weight: 700;
+  font-size: 0.95rem;
+  text-align: center;
+}
+.update-banner__message {
+  line-height: 1.35;
+}
+.update-banner__reload {
+  padding: 0.45rem 1rem;
+  font-size: 0.9rem;
+  flex-shrink: 0;
+}
+
 /* ============================================================
    FOOTER
    ============================================================ */

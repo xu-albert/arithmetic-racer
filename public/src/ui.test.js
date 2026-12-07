@@ -865,3 +865,43 @@ describe('mobile touch keypad on the race screen', () => {
     screen.cleanup();
   });
 });
+
+describe('results screen with Quick Match race-end offset bot truncation', () => {
+  test('never prints an overshot practice bot as a finisher on #podium or #finish-banner', () => {
+    mock.timers.enable({ apis: ['Date'], now: 10_000 });
+    const state = racingState({
+      mode: 'public',
+      raceStartedAt: 10_000,
+      botTimelines: [[1_000, 2_000, 3_000]],
+      players: [
+        player(ME, { score: 2, finishMs: null }),
+        player('bot-1', { handle: 'PracticeBot', isBot: true, isGuest: true, tier: 'fast', score: 0, finishMs: null }),
+      ],
+    });
+    const screen = openRaceScreen(state);
+
+    // Disconnect: local clock runs to 13.5s so the client bot ticker overshoots
+    // past the bot's 3.0s finish line.
+    mock.timers.setTime(13_500);
+    flushFrame();
+
+    // Server ended the race at 2.1s when the human finished; reconnect lands
+    // on the finished snapshot carrying raceEndOffsetMs (without botRows).
+    screen.receive({
+      type: 'state',
+      state: {
+        ...state,
+        state: 'finished',
+        players: [player(ME, { score: 3, finishMs: 2_100 })],
+        lastRace: { raceLength: 3, raceEndOffsetMs: 2_100 },
+      },
+    });
+
+    assert.equal(screen.bannerPlace.textContent, '1st place');
+    assert.equal(screen.podium.children.length, 2);
+    assert.ok(screen.podium.children[0].textContent.includes('Hp-2 (you) — 3/3 in 2.1s'));
+    assert.ok(screen.podium.children[1].textContent.includes("PracticeBot (Guest) — 2/3 — didn't finish"));
+    assert.equal(screen.podium.children[1].classList.contains('unfinished'), true);
+    screen.cleanup();
+  });
+});

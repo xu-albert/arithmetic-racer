@@ -1,5 +1,6 @@
 import PartySocket from 'partysocket';
 import { getOrCreateRacerId, getGuestHandle, setStoredHandle, getOrCreateDeviceId } from './identity.js';
+import { PROTOCOL_VERSION, checkServerProtocolMessage } from './protocol.js';
 
 /**
  * @param {object} opts
@@ -10,7 +11,14 @@ import { getOrCreateRacerId, getGuestHandle, setStoredHandle, getOrCreateDeviceI
  * @param {string} [opts.admissionPass] - short-lived server-issued room pass
  * @param {EventTarget} [opts.page] - where pagehide/pageshow fire; the window
  */
-export function createRoomClient({ roomId, mode, difficulty, deviceId, admissionPass, page = globalThis } = {}) {
+export function createRoomClient({
+  roomId,
+  mode,
+  difficulty,
+  deviceId,
+  admissionPass,
+  page = globalThis,
+} = {}) {
   const party = mode === 'public' ? 'public-race-room' : 'race-room';
 
   // Checked by the Worker on every connection, a reconnect included.
@@ -30,9 +38,27 @@ export function createRoomClient({ roomId, mode, difficulty, deviceId, admission
   // the racerId we send in `hello` is a secret and never comes back out.
   let myPlayerId = null;
 
+  // `closedByCaller` keeps a room this page deliberately left closed.
+  // `protocolMismatched` additionally blocks any further message delivery or
+  // reconnect attempts once an incompatible server protocol is detected, so a
+  // stale browser tab never spin-loops trying to reconnect.
+  let closedByCaller = false;
+  let frozen = false;
+  let protocolMismatched = false;
+
+  function closeSocket() {
+    if (closedByCaller) return;
+    closedByCaller = true;
+    page?.removeEventListener?.('pagehide', onPageHide);
+    page?.removeEventListener?.('pageshow', onPageShow);
+    ws.close();
+  }
+
   ws.addEventListener('open', () => {
+    if (protocolMismatched || closedByCaller) return;
     const helloMsg = {
       type: 'hello',
+      protocolVersion: PROTOCOL_VERSION,
       // The racerId doubles as the reconnect credential: presenting it is what
       // proves this browser owns its seat in the room. Client → server only.
       playerId: getOrCreateRacerId(),
@@ -52,6 +78,14 @@ export function createRoomClient({ roomId, mode, difficulty, deviceId, admission
   ws.addEventListener('message', (e) => {
     let msg;
     try { msg = JSON.parse(e.data); } catch { return; }
+    if (protocolMismatched) return;
+    const proto = checkServerProtocolMessage(msg);
+    if (proto.mismatch) {
+      protocolMismatched = true;
+      closeSocket();
+      for (const l of listeners) l(msg);
+      return;
+    }
     if (msg.type === 'hello-ack') {
       if (typeof msg.playerId === 'string') myPlayerId = msg.playerId;
       // A username is the account's name, not this browser's guest handle:
@@ -71,9 +105,6 @@ export function createRoomClient({ roomId, mode, difficulty, deviceId, admission
   // dropped connection, and reconnect on the way back out, which reclaims the
   // seat (and drains a race's catch-up batch) exactly as after a network drop.
   // A page that is really unloading (persisted false) closes its socket anyway.
-  // `closedByCaller` keeps a room this page deliberately left closed.
-  let closedByCaller = false;
-  let frozen = false;
   function onPageHide(e) {
     if (!e.persisted || closedByCaller) return;
     frozen = true;
@@ -97,17 +128,16 @@ export function createRoomClient({ roomId, mode, difficulty, deviceId, admission
       return () => openListeners.delete(handler);
     },
     send(msg) {
+      if (protocolMismatched) return;
       ws.send(JSON.stringify(msg));
     },
     close() {
-      closedByCaller = true;
-      page?.removeEventListener?.('pagehide', onPageHide);
-      page?.removeEventListener?.('pageshow', onPageShow);
-      ws.close();
+      closeSocket();
     },
     // A fresh upgrade on the same client: the open handler above says hello
     // again, so everything subscribed takes the new snapshot in place.
     reconnect() {
+      if (protocolMismatched || closedByCaller) return;
       ws.reconnect();
     },
     get readyState() {

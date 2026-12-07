@@ -104,6 +104,10 @@ export class PublicRaceRoom extends RaceRoom {
   }
 
   async handleHello(connection, msg) {
+    // Check explicit client protocol version before any room-state gate or
+    // difficulty lock so stale clients always receive PROTOCOL_MISMATCH.
+    if (this.rejectIncompatibleProtocol(connection, msg)) return;
+
     // Source of truth for difficulty is the room name (prefixed by LobbyRouter).
     // The client's msg.difficulty is sanity-checked but never used to write state.
     // This closes the difficulty-hijack vector where any direct WS connection
@@ -336,7 +340,8 @@ export class PublicRaceRoom extends RaceRoom {
   finishRace(raceEndOffsetMs) {
     if (this.state.state === 'finished') return;
 
-    const raceEnd = raceEndOffsetMs ?? (Date.now() - this.state.raceStartedAt);
+    const now = Date.now();
+    const raceEnd = Math.max(0, raceEndOffsetMs ?? (this.state.raceStartedAt != null ? now - this.state.raceStartedAt : 0));
 
     // Finalize bot scores from timelines.
     const bots = this.state.players.filter((p) => p.isBot);
@@ -359,7 +364,6 @@ export class PublicRaceRoom extends RaceRoom {
       if (!p.isBot && !p.dropped && p.finishMs == null) p.dnf = true;
     }
 
-    const now = Date.now();
     this.state.state = 'finished';
     this.state.graceDeadline = null;
     // Quick Match is single-shot: bound how long finished room state can sit in
@@ -371,6 +375,10 @@ export class PublicRaceRoom extends RaceRoom {
     this.state.lastRace = {
       difficulty: this.state.difficulty,
       raceLength: this.state.raceLength,
+      // Authoritative ms offset from raceStartedAt when the race ended, so a
+      // reconnecting client can truncate local practice-bot timelines at the
+      // exact race end even if its disconnect ticker overshot.
+      raceEndOffsetMs: raceEnd,
       // The bots' final rows, as `finish` ranks them. The bots leave
       // `state.players` below, so a socket that missed `finish` and reconnects
       // into the `finished` snapshot would otherwise have only its own replay

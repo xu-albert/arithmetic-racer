@@ -6,10 +6,11 @@
 // `hello` (see identity.js).
 
 import { validateAnswer } from './game.js';
-import { scoreBotAt } from './bot-timeline.js';
+import { scoreBotAt, truncateBotTimeline } from './bot-timeline.js';
 import { rankRacers } from './rankings.js';
 import { CATCHUP_MAX_ENTRIES_PER_PROBLEM } from './catch-up-rules.js';
 import { ROOM_EXPIRED_TYPE } from './room-expiry.js';
+import { checkServerProtocolMessage } from './protocol.js';
 
 const PLAYER_ALIAS = 'player';
 
@@ -244,11 +245,11 @@ export function createRemoteRunner({ roomClient, initialState, youAre, onLocalQu
   }
 
   function tickBots() {
-    if (!botTimelines || stopped) return;
+    if (!botTimelines || stopped || raceSettled) return;
     for (const bot of catchUpBots(raceElapsedMs())) {
       emit('advance', { laneId: bot.id, score: bot.score, finishMs: bot.finishMs });
     }
-    if (botStillRunning() && !stopped) {
+    if (botStillRunning() && !stopped && !raceSettled) {
       botRafId = requestAnimationFrame(tickBots);
     }
   }
@@ -417,6 +418,52 @@ export function createRemoteRunner({ roomClient, initialState, youAre, onLocalQu
     return false;
   }
 
+  function readRaceEndOffsetMs(state) {
+    const v = state?.lastRace?.raceEndOffsetMs;
+    return Number.isFinite(v) && v >= 0 ? v : null;
+  }
+
+  // Truncate client-side practice bot timelines at the room's authoritative
+  // race-end offset and recompute each bot's final score, finishMs, and dnf.
+  // A client whose socket dropped mid-race keeps running its local bot ticker
+  // and can advance a bot past the finish line after the race already ended;
+  // truncating at `raceEndOffsetMs` rolls those overshot bots back so the
+  // results screen never prints a practice opponent as a finisher.
+  function truncateBotsAt(raceEndOffsetMs, fallbackTimelines) {
+    const changed = [];
+    if (raceEndOffsetMs == null) return changed;
+    const source = botTimelines ?? fallbackTimelines;
+    if (!Array.isArray(source) || source.length === 0) return changed;
+    botTimelines = source.map((tl) => truncateBotTimeline(tl, raceEndOffsetMs));
+    for (let i = 0; i < botTimelines.length; i++) {
+      const bot = racers.find((r) => r.id === `bot-${i + 1}`);
+      if (!bot) continue;
+      const before = { score: bot.score, finishMs: bot.finishMs, dropped: bot.dropped };
+      const tl = botTimelines[i];
+      const score = scoreBotAt(tl, raceEndOffsetMs);
+      bot.score = score;
+      if (score >= raceLength) {
+        bot.finishMs = tl[raceLength - 1];
+        bot.dnf = false;
+      } else {
+        bot.finishMs = null;
+        bot.dnf = !bot.dropped;
+      }
+      if (
+        bot.score !== before.score
+        || bot.finishMs !== before.finishMs
+        || bot.dropped !== before.dropped
+      ) changed.push(bot);
+    }
+    return changed;
+  }
+
+  function mergeChanged(target, additions) {
+    for (const r of additions) {
+      if (!target.includes(r)) target.push(r);
+    }
+  }
+
   // The room's own final rows, off a `finished` snapshot. They ride on
   // `lastRace` because the snapshot's player list need not hold them:
   // `botRows` for the bots, which the room strips as it ends a Quick Match,
@@ -513,6 +560,11 @@ export function createRemoteRunner({ roomClient, initialState, youAre, onLocalQu
 
   const unsubscribe = roomClient.on((msg) => {
     if (stopped) return;
+    if (checkServerProtocolMessage(msg).mismatch) {
+      clearPending();
+      if (botRafId) { cancelAnimationFrame(botRafId); botRafId = null; }
+      return;
+    }
 
     switch (msg.type) {
       case 'state': {
@@ -548,9 +600,10 @@ export function createRemoteRunner({ roomClient, initialState, youAre, onLocalQu
         }
         const changed = reconcilePlayers(msg.state.players, msg.state.state, msg.state.mode);
         if (msg.state.state === 'finished' && !raceSettled) {
-          changed.push(...adoptFinalRows(msg.state.lastRace?.botRows, { bots: true }));
-          changed.push(...adoptFinalRows(msg.state.lastRace?.humanRows, { bots: false }));
-          changed.push(...removeUnracedSeats(msg.state.players, msg.state.lastRace?.humanRows));
+          mergeChanged(changed, truncateBotsAt(readRaceEndOffsetMs(msg.state), msg.state.botTimelines));
+          mergeChanged(changed, adoptFinalRows(msg.state.lastRace?.botRows, { bots: true }));
+          mergeChanged(changed, adoptFinalRows(msg.state.lastRace?.humanRows, { bots: false }));
+          mergeChanged(changed, removeUnracedSeats(msg.state.players, msg.state.lastRace?.humanRows));
         }
         if (msg.state.problemSequence?.length) sequence = msg.state.problemSequence;
         // Replay countdown if we joined mid-countdown and haven't seen a countdown event yet.
@@ -595,6 +648,7 @@ export function createRemoteRunner({ roomClient, initialState, youAre, onLocalQu
       }
       case 'bot-timelines': {
         // Public-mode only: server sends this right after race-start with precomputed timelines.
+        if (raceSettled) break;
         botTimelines = msg.botTimelines;
         observeServerClock(msg.serverNow);
         if (msg.raceStartedAt) raceStartedAtMs = msg.raceStartedAt;

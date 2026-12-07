@@ -22,6 +22,7 @@ import { getOrCreateDeviceId, getGuestHandle } from './src/identity.js';
 import { joinMatchmaking } from './src/matchmake-api.js';
 import { mountRecentFinishes } from './src/recent-finishes.js';
 import { renderExpiredScreen } from './src/room-expiry-view.js';
+import { showStaleClientBanner } from './src/stale-client-banner.js';
 import { createScreenNav, createHomeNavigator } from './src/screen-nav.js';
 
 // Cache of the logged-in user's username — set by the `session-ready`
@@ -226,6 +227,16 @@ function handleRoomExpired(msg, mode) {
   screens['room-expired']?.focus();
 }
 
+function handleProtocolMismatch(info) {
+  if (cleanupRace) { cleanupRace(); cleanupRace = null; }
+  if (cleanupCaptcha) { cleanupCaptcha(); cleanupCaptcha = null; }
+  if (lobbyHandle) { lobbyHandle.detach(); lobbyHandle = null; }
+  document.getElementById('invite-modal')?.classList.add('hidden');
+  const answerInput = document.getElementById('answer-input');
+  if (answerInput) answerInput.disabled = true;
+  showStaleClientBanner({ message: info?.message });
+}
+
 function enterRoom(roomId, { mode, difficulty, admissionPass } = {}) {
   if (!mode) {
     const url = new URL('/?room=' + encodeURIComponent(roomId), location.origin);
@@ -238,6 +249,7 @@ function enterRoom(roomId, { mode, difficulty, admissionPass } = {}) {
     screens,
     onRaceStart: handleRoomRaceStart,
     onRoomExpired: (msg) => handleRoomExpired(msg, mode),
+    onProtocolMismatch: handleProtocolMismatch,
     mode,
     difficulty,
     deviceId: getOrCreateDeviceId(),

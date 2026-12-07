@@ -605,6 +605,27 @@ describe("PublicRaceRoom.finishRace — bot finalization", () => {
       expect(snapshot.lastRace.botRows).toHaveLength(2);
       expect(snapshot.lastRace.botRows.find((p) => p.id === "b-2"))
         .toMatchObject({ isBot: true, tier: "slow", score: 5, finishMs: null, dnf: true });
+      expect(snapshot.lastRace.raceEndOffsetMs).toBe(1100);
+    });
+  });
+
+  it("records server-clock raceEndOffsetMs on finished snapshots when finishRace is called without an explicit offset", async () => {
+    await withRoom("test-finish-offset-" + crypto.randomUUID(), async (room) => {
+      room.state.raceLength = 3;
+      room.state.raceStartedAt = Date.now() - 2500;
+      room.state.state = "racing";
+      room.state.botTimelines = [[1000, 2000, 10_000]];
+      room.state.players = [
+        { id: "h-1", isBot: false, score: 3, dropped: false, finishMs: 2500, dnf: false },
+        { id: "bot-1", isBot: true, tier: "medium", handle: "Bot One", score: 0, dropped: false, finishMs: null, dnf: false },
+      ];
+      room.finishRace();
+
+      const snapshot = room.publicState();
+      expect(typeof snapshot.lastRace.raceEndOffsetMs).toBe("number");
+      expect(snapshot.lastRace.raceEndOffsetMs).toBeGreaterThanOrEqual(2500);
+      expect(snapshot.lastRace.raceEndOffsetMs).toBeLessThan(10_000);
+      expect(snapshot.lastRace.botRows[0]).toMatchObject({ score: 2, finishMs: null, dnf: true });
     });
   });
 

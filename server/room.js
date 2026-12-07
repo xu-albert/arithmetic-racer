@@ -8,6 +8,9 @@ import {
   EXPIRED_ROOM_STATE, ROOM_EXPIRED_TYPE, INVITE_EXPIRED_REASON, INVITE_INVALID_REASON,
 } from '../public/src/room-expiry.js';
 import { CATCHUP_MAX_ENTRIES_PER_PROBLEM } from '../public/src/catch-up-rules.js';
+import {
+  PROTOCOL_VERSION, MIN_PROTOCOL_VERSION, PROTOCOL_MISMATCH_CODE, isClientProtocolCompatible,
+} from '../public/src/protocol.js';
 import { insertRaceResult, MAX_DEVICE_ID_LENGTH } from '../worker/race-result-store.js';
 import { CAPTCHA_PROBLEM_COUNT, assessPlausibility } from '../worker/plausibility.js';
 import { containsProfanity } from '../worker/username-validator.js';
@@ -394,6 +397,12 @@ export class RaceRoom extends Server {
   // flood only ever needs to be stopped in the room receiving it.
   socketLimiter = createSocketLimiter();
 
+  // Wire protocol version range advertised on `state`/`hello-ack` and checked
+  // against explicit `hello.protocolVersion` values. Instance properties so
+  // tests can exercise version bumps without patching module exports.
+  protocolVersion = PROTOCOL_VERSION;
+  minProtocolVersion = MIN_PROTOCOL_VERSION;
+
   freshState(id) {
     return freshState(id);
   }
@@ -548,7 +557,13 @@ export class RaceRoom extends Server {
     });
 
     // Don't add player yet — wait for `hello`.
-    connection.send(JSON.stringify({ type: 'state', state: this.publicState(), youAre: null }));
+    connection.send(JSON.stringify({
+      type: 'state',
+      state: this.publicState(),
+      youAre: null,
+      protocolVersion: this.protocolVersion,
+      minProtocolVersion: this.minProtocolVersion,
+    }));
 
     // Someone opening the page is activity: push the winddown out and make
     // sure an alarm exists to enforce it.
@@ -767,7 +782,33 @@ export class RaceRoom extends Server {
 
   // ---------- handlers ----------
 
+  /**
+   * Reject an explicit `hello.protocolVersion` outside `[minProtocolVersion, protocolVersion]`.
+   * A missing/null `protocolVersion` is treated as compatible (legacy/v1) so
+   * native mobile clients that do not yet send the field keep working.
+   * Returns true when rejected (error sent and socket closed).
+   */
+  rejectIncompatibleProtocol(connection, msg) {
+    if (isClientProtocolCompatible(msg?.protocolVersion, {
+      minVersion: this.minProtocolVersion,
+      maxVersion: this.protocolVersion,
+    })) {
+      return false;
+    }
+    connection.send(JSON.stringify({
+      type: 'error',
+      code: PROTOCOL_MISMATCH_CODE,
+      message: 'Update available — please reload to continue.',
+      protocolVersion: this.protocolVersion,
+      minProtocolVersion: this.minProtocolVersion,
+    }));
+    closeQuietly(connection, 'protocol mismatch');
+    return true;
+  }
+
   async handleHello(connection, msg) {
+    if (this.rejectIncompatibleProtocol(connection, msg)) return;
+
     // msg.playerId is the client's racerId — a long-lived secret that lives in
     // the sender's localStorage and nowhere else on the wire. It is the ONLY
     // thing that reattaches a socket to an existing seat, so the reconnect
@@ -819,6 +860,8 @@ export class RaceRoom extends Server {
       connection.send(JSON.stringify({
         type: 'hello-ack', playerId: existing.id, handle: existing.handle,
         handleFromAccount: !!existing.handleFromAccount,
+        protocolVersion: this.protocolVersion,
+        minProtocolVersion: this.minProtocolVersion,
       }));
       // A challenge can be pending across a disconnect (the race ended, the
       // socket dropped before the captcha was answered). The new socket would
@@ -921,7 +964,11 @@ export class RaceRoom extends Server {
     this.ensureLiveCreator();
 
     connection.setState({ ...currentConnState, playerId: player.id, racerId });
-    connection.send(JSON.stringify({ type: 'hello-ack', playerId: player.id, handle, handleFromAccount }));
+    connection.send(JSON.stringify({
+      type: 'hello-ack', playerId: player.id, handle, handleFromAccount,
+      protocolVersion: this.protocolVersion,
+      minProtocolVersion: this.minProtocolVersion,
+    }));
     this.broadcast(JSON.stringify({ type: 'player-joined', player: publicPlayer(player) }));
     await this.persist();
     this.broadcastState();
@@ -1772,7 +1819,13 @@ export class RaceRoom extends Server {
     // Each connection gets its own youAre, so we can't use this.broadcast.
     for (const c of this.getConnections()) {
       const youAre = this.playerFor(c)?.id ?? null;
-      c.send(JSON.stringify({ type: 'state', state: this.publicState(), youAre }));
+      c.send(JSON.stringify({
+        type: 'state',
+        state: this.publicState(),
+        youAre,
+        protocolVersion: this.protocolVersion,
+        minProtocolVersion: this.minProtocolVersion,
+      }));
     }
   }
 

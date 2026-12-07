@@ -1,6 +1,7 @@
 import { createRoomClient } from './room-client.js';
 import { canEditConfig, parseRaceLength, RACE_LENGTH_HINT } from './room-config-rules.js';
 import { createExpiryLatch, ROOM_EXPIRED_TYPE, ROOM_FULL_REASON } from './room-expiry.js';
+import { createProtocolMismatchLatch } from './protocol.js';
 
 const DIFFS = ['easy', 'medium', 'hard'];
 
@@ -10,12 +11,13 @@ const DIFFS = ['easy', 'medium', 'hard'];
  * @param {object} opts.screens
  * @param {function} opts.onRaceStart
  * @param {function} [opts.onRoomExpired] - the room wound down; nothing to join
+ * @param {function} [opts.onProtocolMismatch] - server deployed an incompatible protocol version
  * @param {string} [opts.mode]       - 'public' activates public-mode UI
  * @param {string} [opts.difficulty] - forwarded to createRoomClient for public mode
  * @param {string} [opts.deviceId]   - forwarded to createRoomClient for public mode
  * @param {string} [opts.admissionPass] - carried by the room socket and the invite link
  */
-export function attachLobby({ roomId, screens, onRaceStart, onRoomExpired, mode, difficulty, deviceId, admissionPass }) {
+export function attachLobby({ roomId, screens, onRaceStart, onRoomExpired, onProtocolMismatch, mode, difficulty, deviceId, admissionPass }) {
   const isPublic = mode === 'public';
 
   const roomTitle = document.getElementById('room-title');
@@ -355,12 +357,21 @@ export function attachLobby({ roomId, screens, onRaceStart, onRoomExpired, mode,
   }
 
   // ----- subscribe -----
+  const handleProtocolMismatch = createProtocolMismatchLatch({
+    close: () => client.close(),
+    onMismatch: onProtocolMismatch,
+  });
+
   const handleExpiry = createExpiryLatch({
     close: () => client.close(),
     onExpired: onRoomExpired,
   });
 
   client.on((msg) => {
+    // Checked first: a stale tab speaking an incompatible protocol must stop
+    // reconnecting and ask the user to reload rather than rendering or racing
+    // against mismatched server messages.
+    if (handleProtocolMismatch(msg)) return;
     // Checked ahead of everything else — an expired room has no state worth
     // rendering, and the server may deliver this on the very first message.
     if (handleExpiry(msg)) return;
