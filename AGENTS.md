@@ -300,8 +300,8 @@ The client race runners are tested under `node:test`'s `mock.timers`
 (`public/src/runner.test.js`, `remote-runner.test.js`). One trap: `tick(ms)`
 fires only the timers already due when it is called, not a timer a callback
 chains after itself, so a countdown or bot schedule has to be walked one tick
-at a time. `requestAnimationFrame` does not exist under Node; the remote-runner
-test installs a queue-and-flush shim on `globalThis` for the bot ticker.
+at a time. `requestAnimationFrame` does not exist under Node; both runner tests
+install a queue-and-flush shim on `globalThis` for the bot-timeline ticker.
 
 `getConnections()` is an **iterator**, not an array — partyserver walks the
 hibernating sockets lazily — so array methods on it throw at runtime. Room test
