@@ -2,12 +2,14 @@
 // attempts/streak counters main.js posts straight to /api/race-result.
 //
 // Timers and Date are mocked so a race that would take seconds runs in
-// microseconds and finishes on an exact tick; Math.random is pinned where
-// the bot dropout roll would otherwise make a test flaky.
+// microseconds and finishes on an exact tick; requestAnimationFrame is shimmed
+// onto globalThis so the precomputed bot-timeline ticker is under test control.
 
 import { test, describe, beforeEach, afterEach, mock } from 'node:test';
 import assert from 'node:assert/strict';
+import * as runnerMod from './runner.js';
 import { createRunner, RACE_LENGTH, COUNTDOWN_SECONDS, GRACE_PERIOD_MS } from './runner.js';
+import { computeBotTimelines } from './bot-timeline.js';
 
 const SEED = 4242;
 const PLAYER = { handle: 'Me' };
@@ -34,15 +36,44 @@ function startRacing(runner) {
   for (let i = 0; i < COUNTDOWN_SECONDS; i++) mock.timers.tick(1000);
 }
 
-// Same reason: bots chain one timer per answer, so a long wait is many ticks.
-function waitMs(ms, step = 100) {
-  for (let t = 0; t < ms; t += step) mock.timers.tick(step);
+// requestAnimationFrame shim: frames queue and run only when the test flushes.
+let frames;
+let nextFrameId;
+let origRaf;
+let origCancelRaf;
+
+function flushFrames() {
+  const pending = [...frames.entries()];
+  frames.clear();
+  for (const [, fn] of pending) fn(Date.now());
+}
+
+// Advance the mocked clock and flush one animation frame per step.
+function advanceClock(ms, step = 100) {
+  for (let t = 0; t < ms; t += step) {
+    mock.timers.tick(step);
+    flushFrames();
+  }
 }
 
 beforeEach(() => {
   mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 100_000 });
+  frames = new Map();
+  nextFrameId = 1;
+  origRaf = globalThis.requestAnimationFrame;
+  origCancelRaf = globalThis.cancelAnimationFrame;
+  globalThis.requestAnimationFrame = (fn) => {
+    const id = nextFrameId++;
+    frames.set(id, fn);
+    return id;
+  };
+  globalThis.cancelAnimationFrame = (id) => {
+    frames.delete(id);
+  };
 });
 afterEach(() => {
+  globalThis.requestAnimationFrame = origRaf;
+  globalThis.cancelAnimationFrame = origCancelRaf;
   mock.timers.reset();
   mock.restoreAll();
 });
@@ -171,7 +202,6 @@ describe('finishing', () => {
   });
 
   test('after the player finishes, bots still racing get the grace period, then read as dnf', () => {
-    mock.method(Math, 'random', () => 0.5); // never drop out; delays sit on the mean
     const runner = solo({ bots: [{ handle: 'Slow', tier: 'slow' }], difficulty: 'hard', length: 3 });
     startRacing(runner);
     const events = record(runner);
@@ -188,78 +218,109 @@ describe('finishing', () => {
     assert.deepEqual(finish.data.rankings.map((r) => r.id), ['player', 'bot-0']);
   });
 
-  test('a bot that beats the player is ranked ahead by finish time', () => {
-    mock.method(Math, 'random', () => 0.5);
+  test('a bot that beats the player is ranked ahead by its exact timeline finish time', () => {
     // Fast bots on easy answer every ~1.2s; the player waits 10s before answering.
     const runner = solo({ bots: [{ handle: 'Fast', tier: 'fast' }], difficulty: 'easy', length: 3 });
+    const expectedFinishMs = runner.botTimelines[0].at(-1);
     startRacing(runner);
     const events = record(runner);
-    waitMs(10_000);
+    advanceClock(10_000);
     const botAdvances = events.filter((e) => e.event === 'advance' && e.data.laneId === 'bot-0');
     assert.equal(botAdvances.at(-1).data.score, 3);
-    assert.ok(botAdvances.at(-1).data.finishMs > 0);
+    assert.equal(botAdvances.at(-1).data.finishMs, expectedFinishMs);
     finishPlayer(runner);
     const finish = events.find((e) => e.event === 'finish');
     assert.deepEqual(finish.data.rankings.map((r) => r.id), ['bot-0', 'player']);
+    assert.equal(finish.data.rankings[0].finishMs, expectedFinishMs);
     assert.ok(finish.data.rankings[0].finishMs < finish.data.rankings[1].finishMs);
   });
 
   test('the race ends early when every racer is done, without waiting out the grace period', () => {
-    mock.method(Math, 'random', () => 0.5);
     const runner = solo({ bots: [{ handle: 'Fast', tier: 'fast' }], difficulty: 'easy', length: 3 });
     startRacing(runner);
     const events = record(runner);
-    waitMs(10_000);
+    advanceClock(10_000);
     finishPlayer(runner);
     assert.equal(events.at(-1).event, 'finish');
   });
 
+  test('a bot finishing inside the grace period without animation frames is still caught up at grace expiry', () => {
+    const runner = solo({ bots: [{ handle: 'Fast', tier: 'fast' }], difficulty: 'easy', length: 3 });
+    const botFinishMs = runner.botTimelines[0].at(-1);
+    assert.ok(botFinishMs < GRACE_PERIOD_MS, 'fast easy 3-problem bot finishes inside 5s grace');
+    startRacing(runner);
+    const events = record(runner);
+    finishPlayer(runner);
+    // Do not flush rAF frames (simulates a throttled background tab): only the grace timer fires.
+    mock.timers.tick(GRACE_PERIOD_MS);
+    const finish = events.find((e) => e.event === 'finish');
+    assert.ok(finish, 'finish emitted at grace expiry');
+    const bot = finish.data.rankings.find((r) => r.id === 'bot-0');
+    assert.equal(bot.dnf, false);
+    assert.equal(bot.score, 3);
+    assert.equal(bot.finishMs, botFinishMs);
+  });
+
   test('finish fires once even though both the grace timer and allDone can reach it', () => {
-    mock.method(Math, 'random', () => 0.5);
     const runner = solo({ bots: [{ handle: 'Fast', tier: 'fast' }], difficulty: 'easy', length: 3 });
     startRacing(runner);
     const events = record(runner);
     finishPlayer(runner);
-    waitMs(GRACE_PERIOD_MS * 4);
+    advanceClock(GRACE_PERIOD_MS * 4);
     assert.equal(events.filter((e) => e.event === 'finish').length, 1);
   });
 });
 
-describe('bot dropouts', () => {
-  test('a bot can drop mid-race, is announced, and lands at the bottom of the podium', () => {
-    // Below DROPOUT_CHANCE_PER_ANSWER on every roll: the bot drops the first
-    // time it is allowed to (score 3, with more than 2 problems left).
-    mock.method(Math, 'random', () => 0.001);
-    const runner = solo({ bots: [{ handle: 'Flaky', tier: 'fast' }], difficulty: 'easy', length: 10 });
+describe('precomputed bot timelines', () => {
+  test('timelines match computeBotTimelines and advance bots on animation frames, not setTimeout', () => {
+    const botSeed = 777;
+    const expected = computeBotTimelines({
+      botSeed,
+      botTiers: ['fast', 'slow'],
+      difficulty: 'easy',
+      raceLength: 3,
+    });
+    const runner = solo({
+      botSeed,
+      bots: [{ handle: 'Fast', tier: 'fast' }, { handle: 'Slow', tier: 'slow' }],
+      difficulty: 'easy',
+      length: 3,
+    });
+    assert.deepEqual(runner.botTimelines, expected);
     startRacing(runner);
     const events = record(runner);
-    waitMs(60_000);
-    const drop = events.find((e) => e.event === 'drop');
-    assert.deepEqual(drop, { event: 'drop', data: { laneId: 'bot-0' } });
-    const bot = runner.racers[1];
-    assert.equal(bot.dropped, true);
-    assert.equal(bot.score, 3);
-    assert.equal(events.filter((e) => e.event === 'advance' && e.data.laneId === 'bot-0').length, 3);
-    for (const p of runner.sequence) runner.submitAnswer(String(p.answer));
-    const finish = events.find((e) => e.event === 'finish');
-    assert.deepEqual(finish.data.rankings.map((r) => r.id), ['player', 'bot-0']);
+
+    // Advancing timers alone without animation frames does not move bots (no setTimeout bot engine).
+    mock.timers.tick(expected[0][0] + 10);
+    assert.deepEqual(events.filter((e) => e.event === 'advance'), []);
+    assert.equal(runner.racers[1].score, 0);
+
+    // Flushing the queued animation frame advances the fast bot to its timeline score.
+    flushFrames();
+    const fastAdvances = events.filter((e) => e.event === 'advance' && e.data.laneId === 'bot-0');
+    assert.equal(fastAdvances.length, 1);
+    assert.equal(fastAdvances[0].data.score, 1);
+    assert.equal(fastAdvances[0].data.finishMs, null);
   });
 
-  test('a bot never drops within two problems of the finish', () => {
+  test('solo bots never drop out mid-race and DROPOUT_CHANCE_PER_ANSWER is removed', () => {
+    assert.equal('DROPOUT_CHANCE_PER_ANSWER' in runnerMod, false);
+    // Previously Math.random() = 0.001 forced a dropout at score 3 on a 10-problem race.
     mock.method(Math, 'random', () => 0.001);
-    // length 5: dropouts allowed only at score 3 < length - 2 = 3 → never.
-    const runner = solo({ bots: [{ handle: 'Flaky', tier: 'fast' }], difficulty: 'easy', length: 5 });
+    const runner = solo({ bots: [{ handle: 'Steady', tier: 'fast' }], difficulty: 'easy', length: 10 });
     startRacing(runner);
     const events = record(runner);
-    waitMs(60_000);
+    advanceClock(60_000);
     assert.equal(events.some((e) => e.event === 'drop'), false);
-    assert.equal(runner.racers[1].score, 5);
+    const bot = runner.racers[1];
+    assert.equal(bot.dropped, false);
+    assert.equal(bot.score, 10);
+    assert.equal(bot.finishMs, runner.botTimelines[0].at(-1));
   });
 });
 
 describe('quit and stop', () => {
   test('quit mid-race drops the player and locks the podium immediately', () => {
-    mock.method(Math, 'random', () => 0.5);
     const runner = solo({ bots: [{ handle: 'A', tier: 'medium' }] });
     startRacing(runner);
     const events = record(runner);
@@ -288,13 +349,14 @@ describe('quit and stop', () => {
     assert.equal(runner.racers[0].dropped, false);
   });
 
-  test('stop clears every pending timer so nothing fires after the screen is torn down', () => {
-    mock.method(Math, 'random', () => 0.5);
+  test('stop clears pending timers and cancels animation frames so nothing fires after teardown', () => {
     const runner = solo({ bots: [{ handle: 'A', tier: 'fast' }] });
-    runner.start();
+    startRacing(runner);
+    assert.equal(frames.size, 1, 'bot rAF loop is scheduled');
     const events = record(runner);
     runner.stop();
-    waitMs(60_000);
+    assert.equal(frames.size, 0, 'bot rAF loop is cancelled');
+    advanceClock(60_000);
     assert.deepEqual(events, []);
     assert.equal(runner.getState(), 'finished');
   });

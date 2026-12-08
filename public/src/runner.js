@@ -1,5 +1,5 @@
-// Local "simulated server" — owns race state, drives bot timers, exposes events.
-// Same shape as the real Socket.io server we'll build in Phase 6, so the UI doesn't change.
+// Local "simulated server" — owns race state, drives precomputed bot timelines, exposes events.
+// Same shape as remote-runner.js, so attachRaceUI works unchanged across solo and rooms.
 //
 // Events emitted (as (eventName, payload)):
 //   countdown { n }           — n=3, 2, 1; one per second before start
@@ -7,22 +7,30 @@
 //   advance   { laneId, score, finishMs? }   — a racer answered correctly; finishMs set if they finished
 //   problem   { problem }     — next problem for the player after a correct answer
 //   wrong     { laneId }      — player submitted a wrong answer (no penalty, just a UI ping)
-//   drop      { laneId }      — a bot dropped out mid-race (looks like a disconnect)
+//   drop      { laneId }      — player quit mid-race
 //   finish    { rankings }    — race over; rankings sorted best-first, dropped at the bottom
 
 import { generateSequence, validateAnswer } from './game.js';
-import { nextBotDelay } from './bot.js';
+import { computeBotTimelines, scoreBotAt } from './bot-timeline.js';
 import { rankRacers } from './rankings.js';
 
 export const RACE_LENGTH = 10;
 export const COUNTDOWN_SECONDS = 3;
-export const DROPOUT_CHANCE_PER_ANSWER = 0.012;
-// After the player crosses the line, give close-behind racers this long to finish
+// After the player crosses the line, give close-behind bots this long to finish
 // before locking in the podium. Anyone still racing at expiry is marked dnf.
 export const GRACE_PERIOD_MS = 5000;
 
-export function createRunner({ difficulty, seed, player, bots = [], length = RACE_LENGTH }) {
+export function createRunner({ difficulty, seed, botSeed, player, bots = [], length = RACE_LENGTH }) {
   const sequence = generateSequence(difficulty, length, seed);
+  // XOR decorrelates the bot RNG stream from the problem sequence when callers
+  // pass only `seed`, while keeping a given seed deterministic across replays.
+  const resolvedBotSeed = botSeed ?? (((seed ?? 0) ^ 0x9e3779b9) >>> 0);
+  const botTimelines = computeBotTimelines({
+    botSeed: resolvedBotSeed,
+    botTiers: bots.map((b) => b.tier),
+    difficulty,
+    raceLength: length,
+  });
 
   const racers = [
     {
@@ -56,6 +64,7 @@ export function createRunner({ difficulty, seed, player, bots = [], length = RAC
   const listeners = new Set();
   let state = 'idle';
   let startedAt = null;
+  let botRafId = null;
   const timers = new Set();
 
   function emit(event, data) {
@@ -76,9 +85,58 @@ export function createRunner({ difficulty, seed, player, bots = [], length = RAC
     timers.clear();
   }
 
-  function advance(laneId) {
+  function cancelBotTick() {
+    if (botRafId != null) {
+      if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(botRafId);
+      botRafId = null;
+    }
+  }
+
+  function botsStillRunning() {
+    return botTimelines.some((_, i) => {
+      const bot = racers[i + 1];
+      return bot && bot.finishMs == null && !bot.dropped && !bot.dnf;
+    });
+  }
+
+  function catchUpBots(elapsed) {
+    const moved = [];
+    if (elapsed < 0) return moved;
+    for (let i = 0; i < botTimelines.length; i++) {
+      const bot = racers[i + 1];
+      if (!bot || bot.finishMs != null || bot.dropped || bot.dnf) continue;
+      const timeline = botTimelines[i];
+      const newScore = scoreBotAt(timeline, elapsed);
+      if (newScore <= bot.score) continue;
+      bot.score = newScore;
+      if (newScore >= length) {
+        bot.finishMs = timeline[length - 1];
+      }
+      moved.push(bot);
+    }
+    return moved;
+  }
+
+  function emitBotAdvances(moved) {
+    for (const bot of moved) {
+      emit('advance', { laneId: bot.id, score: bot.score, finishMs: bot.finishMs });
+    }
+  }
+
+  function tickBots() {
+    botRafId = null;
     if (state !== 'racing') return;
-    const r = racers.find((x) => x.id === laneId);
+    const moved = catchUpBots(Date.now() - startedAt);
+    emitBotAdvances(moved);
+    if (moved.length > 0) checkRaceComplete();
+    if (state === 'racing' && botsStillRunning() && typeof requestAnimationFrame === 'function') {
+      botRafId = requestAnimationFrame(tickBots);
+    }
+  }
+
+  function advancePlayer() {
+    if (state !== 'racing') return;
+    const r = racers[0];
     if (!r || r.dropped || r.score >= length) return;
     const prev = !r.isBot && r.problemTimings.length > 0
       ? r.problemTimings[r.problemTimings.length - 1]
@@ -92,18 +150,16 @@ export function createRunner({ difficulty, seed, player, bots = [], length = RAC
       r.finishMs = elapsed;
     }
     emit('advance', { laneId: r.id, score: r.score, finishMs: r.finishMs });
-    if (r.id === 'player' && r.score >= length) {
-      // Give close-behind racers a short window to finish before locking the podium.
-      setTimer(finishRace, GRACE_PERIOD_MS);
+    if (r.score >= length) {
+      // Catch up bots before deciding whether to arm the grace window, so bots
+      // that already crossed the line end the race immediately.
+      emitBotAdvances(catchUpBots(Date.now() - startedAt));
+      checkRaceComplete();
+      if (state === 'racing') {
+        // Give close-behind bots a short window to finish before locking the podium.
+        setTimer(finishRace, GRACE_PERIOD_MS);
+      }
     }
-    checkRaceComplete();
-  }
-
-  function dropBot(bot) {
-    if (bot.dropped) return;
-    bot.dropped = true;
-    emit('drop', { laneId: bot.id });
-    checkRaceComplete();
   }
 
   function checkRaceComplete() {
@@ -112,32 +168,13 @@ export function createRunner({ difficulty, seed, player, bots = [], length = RAC
     if (allDone) finishRace();
   }
 
-  function maybeDropOut(bot) {
-    // Only drop in the middle of a race, never at the very start (looks unnatural)
-    // and never within 2 of the finish (steals the finish-line drama).
-    if (bot.score < 3 || bot.score >= length - 2) return false;
-    if (Math.random() < DROPOUT_CHANCE_PER_ANSWER) {
-      dropBot(bot);
-      return true;
-    }
-    return false;
-  }
-
-  function scheduleBot(bot) {
-    if (state !== 'racing' || bot.dropped || bot.score >= length) return;
-    const delay = nextBotDelay(bot.tier, difficulty);
-    setTimer(() => {
-      if (maybeDropOut(bot)) return;
-      advance(bot.id);
-      scheduleBot(bot);
-    }, delay);
-  }
-
   function startRace() {
     state = 'racing';
     startedAt = Date.now();
     emit('start', { problem: sequence[0] });
-    for (const bot of racers.filter((r) => r.isBot)) scheduleBot(bot);
+    if (botTimelines.length > 0 && typeof requestAnimationFrame === 'function') {
+      botRafId = requestAnimationFrame(tickBots);
+    }
   }
 
   function getRankings() {
@@ -147,7 +184,11 @@ export function createRunner({ difficulty, seed, player, bots = [], length = RAC
   function finishRace() {
     if (state === 'finished') return;
     state = 'finished';
+    cancelBotTick();
     clearAllTimers();
+    if (startedAt != null) {
+      emitBotAdvances(catchUpBots(Date.now() - startedAt));
+    }
     for (const r of racers) {
       if (!r.dropped && r.finishMs == null) r.dnf = true;
     }
@@ -157,6 +198,7 @@ export function createRunner({ difficulty, seed, player, bots = [], length = RAC
   return {
     racers,
     sequence,
+    botTimelines,
     raceLength: length,
     getRankings,
 
@@ -189,7 +231,7 @@ export function createRunner({ difficulty, seed, player, bots = [], length = RAC
         if (player.currentStreak > player.longestStreak) {
           player.longestStreak = player.currentStreak;
         }
-        advance('player');
+        advancePlayer();
         const next = sequence[player.score] ?? null;
         if (next && state === 'racing') emit('problem', { problem: next });
         return { correct: true, next };
@@ -219,6 +261,7 @@ export function createRunner({ difficulty, seed, player, bots = [], length = RAC
     },
 
     stop() {
+      cancelBotTick();
       clearAllTimers();
       state = 'finished';
     },
