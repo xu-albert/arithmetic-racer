@@ -12,6 +12,7 @@
 // read+write per join against the free daily quota.
 
 import { allowRequest } from "../rate-limit.js";
+import { MAX_DEVICE_ID_LENGTH } from "../race-result-store.js";
 import { issueAdmissionPass } from "../../server/admission-pass.js";
 
 const DIFFICULTIES = new Set(["easy", "medium", "hard"]);
@@ -31,6 +32,9 @@ export async function handleMatchmakeJoin(request, env) {
   }
   if (typeof body?.device_id !== "string" || body.device_id.length === 0) {
     return Response.json({ error: "missing_device_id" }, { status: 400 });
+  }
+  if (body.device_id.length > MAX_DEVICE_ID_LENGTH) {
+    return Response.json({ error: "invalid_device_id" }, { status: 400 });
   }
   const { difficulty, device_id } = body;
 

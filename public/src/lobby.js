@@ -2,6 +2,8 @@ import { createRoomClient } from './room-client.js';
 import { canEditConfig, parseRaceLength, RACE_LENGTH_HINT } from './room-config-rules.js';
 import { createExpiryLatch, ROOM_EXPIRED_TYPE, ROOM_FULL_REASON } from './room-expiry.js';
 import { createProtocolMismatchLatch } from './protocol.js';
+import { MAX_PLAYERS } from './auto-start.js';
+import { titleCase } from './race-format.js';
 
 const DIFFS = ['easy', 'medium', 'hard'];
 
@@ -67,6 +69,8 @@ export function attachLobby({ roomId, screens, onRaceStart, onRoomExpired, onPro
   let inviteShownThisSession = false;
   let raceStartHandled = false;
   let prevServerState = null;
+  let disconnected = false;
+  let toastTimer = null;
 
   // Public matches are anonymous drop-ins — the internal room slug is
   // meaningless to players, so don't surface it.
@@ -159,7 +163,7 @@ export function attachLobby({ roomId, screens, onRaceStart, onRoomExpired, onPro
     // pick a different difficulty for the rematch.
     const inLobby = currentState.state === 'lobby';
     const isCreator = meIsCreator();
-    const configEditable = canEditConfig({ roomState: currentState.state, isCreator });
+    const configEditable = !disconnected && canEditConfig({ roomState: currentState.state, isCreator });
     diffBtns.forEach((btn) => {
       const matches = btn.dataset.difficulty === currentState.difficulty;
       btn.setAttribute('aria-pressed', matches ? 'true' : 'false');
@@ -185,21 +189,25 @@ export function attachLobby({ roomId, screens, onRaceStart, onRoomExpired, onPro
         const humanCount = currentState.players.filter((p) => !p.isBot).length;
         searchingPill.classList.toggle('hidden', currentState.state !== 'lobby');
         if (currentState.state === 'lobby') {
-          searchingPill.textContent = `Searching… ${humanCount} / 6 humans`;
+          searchingPill.textContent = disconnected
+            ? 'Reconnecting…'
+            : `Searching… ${humanCount} / ${MAX_PLAYERS} humans`;
         }
       }
       if (findAnotherBtn) {
         findAnotherBtn.classList.toggle('hidden', !isFinished);
       }
     } else {
-      startBtn.disabled = !(inLobby && isCreator && enoughPlayers);
+      startBtn.disabled = disconnected || !(inLobby && isCreator && enoughPlayers);
       startBtn.classList.toggle('hidden', currentState.state !== 'lobby');
       rematchBtn.classList.toggle('hidden', !isFinished);
-      rematchBtn.disabled = !isCreator;
+      rematchBtn.disabled = disconnected || !isCreator;
     }
 
     // Hint
-    if (currentState.state === 'lobby') {
+    if (disconnected) {
+      hint.textContent = 'Connection lost — reconnecting…';
+    } else if (currentState.state === 'lobby') {
       if (isPublic) {
         hint.textContent = 'Any lane no human takes gets a practice bot.';
       } else if (!enoughPlayers) {
@@ -285,9 +293,10 @@ export function attachLobby({ roomId, screens, onRaceStart, onRoomExpired, onPro
   inviteModal.addEventListener('click', (e) => {
     if (e.target === inviteModal) closeInvite();
   });
-  document.addEventListener('keydown', (e) => {
+  function onKeyDown(e) {
     if (e.key === 'Escape' && !inviteModal.classList.contains('hidden')) closeInvite();
-  });
+  }
+  document.addEventListener('keydown', onKeyDown);
 
   // ----- control wiring -----
   diffBtns.forEach((btn) => {
@@ -337,8 +346,8 @@ export function attachLobby({ roomId, screens, onRaceStart, onRoomExpired, onPro
     toast.className = `error-toast${kind === 'info' ? ' info' : ''}`;
     toast.textContent = msg;
     toast.classList.add('visible');
-    clearTimeout(showToast._t);
-    showToast._t = setTimeout(() => toast.classList.remove('visible'), 3000);
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toast.classList.remove('visible'), 3000);
   }
 
   function showError(msg) {
@@ -367,6 +376,22 @@ export function attachLobby({ roomId, screens, onRaceStart, onRoomExpired, onPro
     onExpired: onRoomExpired,
   });
 
+  client.onClose(() => {
+    disconnected = true;
+    if (currentState) {
+      render();
+    } else {
+      hint.textContent = 'Connection lost — reconnecting…';
+      if (searchingPill) searchingPill.textContent = 'Reconnecting…';
+    }
+  });
+
+  client.onOpen(() => {
+    if (!disconnected) return;
+    disconnected = false;
+    if (currentState) render();
+  });
+
   client.on((msg) => {
     // Checked first: a stale tab speaking an incompatible protocol must stop
     // reconnecting and ask the user to reload rather than rendering or racing
@@ -376,6 +401,7 @@ export function attachLobby({ roomId, screens, onRaceStart, onRoomExpired, onPro
     // rendering, and the server may deliver this on the very first message.
     if (handleExpiry(msg)) return;
     if (msg.type === 'state') {
+      disconnected = false;
       currentState = msg.state;
       youAre = msg.youAre;
 
@@ -420,7 +446,7 @@ export function attachLobby({ roomId, screens, onRaceStart, onRoomExpired, onPro
       // results screen. Announce it — a race that silently swaps difficulty
       // under the other players is worse than one you can't reconfigure.
       if (!meIsCreator()) {
-        const diff = msg.difficulty ? msg.difficulty[0].toUpperCase() + msg.difficulty.slice(1) : '';
+        const diff = titleCase(msg.difficulty);
         showToast(`Host set the race to ${diff} · ${msg.raceLength} problems`, 'info');
       }
     } else if (msg.type === 'error') {
@@ -442,6 +468,8 @@ export function attachLobby({ roomId, screens, onRaceStart, onRoomExpired, onPro
     client,
     detach() {
       client.close();
+      document.removeEventListener('keydown', onKeyDown);
+      clearTimeout(toastTimer);
       searchingPill?.remove();
       findAnotherBtn?.remove();
     },

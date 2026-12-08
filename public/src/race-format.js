@@ -58,3 +58,28 @@ export function fmtRelative(iso) {
   const days = Math.round(h / 24);
   return `${days}d ago`;
 }
+
+/** "easy" → "Easy". */
+export function titleCase(s) {
+  if (!s) return "";
+  return s[0].toUpperCase() + s.slice(1);
+}
+
+/**
+ * Monotonic selection token so an older in-flight fetch never paints over a
+ * newer tab or filter selection (shared by the leaderboard and profile history).
+ */
+export function createSelectionTicket() {
+  let current = 0;
+  return {
+    next() {
+      return ++current;
+    },
+    isCurrent(ticket) {
+      return ticket === current;
+    },
+    invalidate() {
+      ++current;
+    },
+  };
+}

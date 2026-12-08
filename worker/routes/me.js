@@ -7,7 +7,7 @@
 // Bearer token). Tests inject a user id through that module's _setTestUserId
 // override instead of signing in for real.
 
-import { db, withColumnFallback } from "../db.js";
+import { db, withColumnFallback, isUniqueConstraintError } from "../db.js";
 import { validateUsernameSync } from "../username-validator.js";
 import { readUserId } from "../session.js";
 import { runClaim } from "../auth.js";
@@ -343,10 +343,20 @@ export async function handlePostUsername(request, env) {
     .first();
   const wasUnset = !before?.username;
 
-  await db(env)
-    .prepare(`UPDATE "user" SET username = ? WHERE id = ?`)
-    .bind(username, userId)
-    .run();
+  try {
+    await db(env)
+      .prepare(`UPDATE "user" SET username = ? WHERE id = ?`)
+      .bind(username, userId)
+      .run();
+  } catch (err) {
+    // Concurrent renames can both pass the SELECT pre-check above before the
+    // second UPDATE hits the table's UNIQUE constraint; map that race to 400
+    // "taken" instead of surfacing a 500.
+    if (isUniqueConstraintError(err, "user.username")) {
+      return Response.json({ error: "taken" }, { status: 400 });
+    }
+    throw err;
+  }
 
   if (wasUnset && deviceId) {
     try {

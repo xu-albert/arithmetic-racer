@@ -636,6 +636,43 @@ describe("POST /api/me/username", () => {
     // For "admin" specifically the validator returns reserved.
     expect(body.error).toBe("reserved");
   });
+
+  it("maps a racing UNIQUE constraint violation on user.username to 400 taken", async () => {
+    await seedUser(env, { id: "u1", email: "u1@example.com", username: "Alice" });
+    await seedUser(env, { id: "u2", email: "u2@example.com", username: "RacedName" });
+    _setTestUserId("u1");
+
+    // Simulate a race where the SELECT pre-check misses the concurrent insert,
+    // so the UPDATE hits the real SQLite UNIQUE constraint on user.username.
+    const racingEnv = {
+      ...env,
+      DB: {
+        prepare(sql) {
+          const stmt = env.DB.prepare(sql);
+          if (/SELECT id FROM "user" WHERE LOWER\(username\)/i.test(sql)) {
+            return {
+              bind(...args) {
+                stmt.bind(...args);
+                return { first: async () => null };
+              },
+            };
+          }
+          return stmt;
+        },
+      },
+    };
+
+    const res = await handlePostUsername(
+      new Request("http://x/api/me/username", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ username: "RacedName" }),
+      }),
+      racingEnv
+    );
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: "taken" });
+  });
 });
 
 // --- GET /api/stats/by-device/:device_id ------------------------------------

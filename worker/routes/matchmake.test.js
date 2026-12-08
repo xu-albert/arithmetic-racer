@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { env } from "cloudflare:test";
 import { handleMatchmakeJoin } from "./matchmake.js";
+import { MAX_DEVICE_ID_LENGTH } from "../race-result-store.js";
 
 function makeReq(body) {
   return new Request("http://test.local/api/matchmake/join", {
@@ -65,6 +66,24 @@ describe("POST /api/matchmake/join", () => {
     const allowed = { ...env, MATCHMAKING_LIMIT: { limit: async () => ({ success: true }) } };
     const res = await handleMatchmakeJoin(makeReq({ difficulty: "easy", device_id: "dev-ok" }), allowed);
     expect(res.status).toBe(200);
+  });
+
+  it("rejects device_id exceeding MAX_DEVICE_ID_LENGTH with 400 before rate limiting", async () => {
+    const seen = [];
+    const tracked = {
+      ...env,
+      MATCHMAKING_LIMIT: { limit: async ({ key }) => (seen.push(key), { success: true }) },
+    };
+    const over = "d".repeat(MAX_DEVICE_ID_LENGTH + 1);
+    const res = await handleMatchmakeJoin(makeReq({ difficulty: "medium", device_id: over }), tracked);
+    expect(res.status).toBe(400);
+    expect((await res.json()).error).toBe("invalid_device_id");
+    expect(seen).toEqual([]);
+
+    const atLimit = "d".repeat(MAX_DEVICE_ID_LENGTH);
+    const ok = await handleMatchmakeJoin(makeReq({ difficulty: "medium", device_id: atLimit }), tracked);
+    expect(ok.status).toBe(200);
+    expect(seen).toEqual([`rl:${atLimit}`]);
   });
 
   it("fails open when the limiter throws or is missing", async () => {

@@ -57,6 +57,7 @@ function fakeEl() {
 
 function installDom() {
   const els = new Map();
+  const docListeners = new Map();
   globalThis.document = {
     getElementById: (id) => {
       if (!els.has(id)) els.set(id, fakeEl());
@@ -66,7 +67,16 @@ function installDom() {
     querySelector: () => null,
     createElement: () => fakeEl(),
     body: fakeEl(),
-    addEventListener: () => {},
+    addEventListener: (kind, fn) => {
+      (docListeners.get(kind) ?? docListeners.set(kind, new Set()).get(kind)).add(fn);
+    },
+    removeEventListener: (kind, fn) => {
+      docListeners.get(kind)?.delete(fn);
+    },
+    dispatch: (kind, event) => {
+      for (const fn of [...(docListeners.get(kind) ?? [])]) fn(event);
+    },
+    listenerCount: (kind) => docListeners.get(kind)?.size ?? 0,
   };
   globalThis.location = { host: 'localhost', origin: 'http://localhost', search: '', assign: () => {} };
   globalThis.history = { replaceState: () => {} };
@@ -97,6 +107,8 @@ class FakePartySocket {
   reconnect() { this.reconnects = (this.reconnects ?? 0) + 1; }
   /** The upgrade completing. */
   opened() { for (const fn of this.listeners.open ?? []) fn(); }
+  /** An unexpected socket drop. */
+  closed() { for (const fn of this.listeners.close ?? []) fn(); }
   /** Deliver a server frame. */
   push(obj) { for (const fn of this.listeners.message ?? []) fn({ data: JSON.stringify(obj) }); }
 }
@@ -282,4 +294,60 @@ test('the lobby offers a rename only to a guest seat, never to one named by its 
 
   ws.push({ type: 'state', state: racingState({ state: 'lobby', players: [seat({ handle: 'ZestyHare', isGuest: true })] }), youAre: ME });
   assert.equal(handleSpan().className, 'player-handle editable');
+});
+
+describe('lobby disconnect feedback and detach cleanup', () => {
+  beforeEach(() => {
+    sockets.length = 0;
+  });
+
+  test('an unexpected socket close disables lobby controls and shows reconnecting until state resumes', () => {
+    const els = installDom();
+    els.set('invite-modal', fakeEl());
+    els.get('invite-modal').classList.add('hidden');
+    attachLobby({
+      roomId: 'drop-room',
+      screens: { 'lobby-room': fakeEl(), race: fakeEl(), results: fakeEl() },
+      onRaceStart: () => {},
+      deviceId: 'drop-device',
+    });
+    const ws = sockets.at(-1);
+    const players = racingState().players.map((p) => ({ ...p, isCreator: p.id === ME }));
+    const waiting = racingState({ state: 'lobby', problemSequence: [], players });
+
+    ws.opened();
+    ws.push({ type: 'state', state: waiting, youAre: ME });
+    assert.equal(els.get('start-race-btn').disabled, false);
+    assert.equal(els.get('race-length-input').disabled, false);
+
+    ws.closed();
+    assert.equal(els.get('start-race-btn').disabled, true);
+    assert.equal(els.get('race-length-input').disabled, true);
+    assert.equal(els.get('lobby-hint').textContent, 'Connection lost — reconnecting…');
+
+    ws.opened();
+    assert.equal(els.get('start-race-btn').disabled, false);
+    assert.equal(els.get('race-length-input').disabled, false);
+    assert.equal(els.get('lobby-hint').textContent, '');
+  });
+
+  test('detach removes the document Escape keydown listener', () => {
+    const els = installDom();
+    const invite = fakeEl();
+    els.set('invite-modal', invite);
+    const lobby = attachLobby({
+      roomId: 'detach-room',
+      screens: { 'lobby-room': fakeEl(), race: fakeEl(), results: fakeEl() },
+      onRaceStart: () => {},
+      deviceId: 'detach-device',
+    });
+    assert.equal(document.listenerCount('keydown'), 1);
+
+    lobby.detach();
+    assert.equal(document.listenerCount('keydown'), 0);
+
+    invite.classList.remove('hidden');
+    document.dispatch('keydown', { key: 'Escape' });
+    assert.equal(invite.classList.contains('hidden'), false);
+  });
 });

@@ -28,7 +28,18 @@ export default defineConfig({
       obscenity: "./node_modules/obscenity/dist/index.js",
     },
   },
+  // Bundle obscenity with Vite so workerd never falls back to its CJS require
+  // handler, which fails when the checkout path contains spaces (e.g.
+  // "Application Support" encoded as "%20").
   test: {
+    deps: {
+      optimizer: {
+        ssr: {
+          enabled: true,
+          include: ["obscenity"],
+        },
+      },
+    },
     // Every test file gets its own ephemeral D1, so the schema is applied per
     // file rather than once globally.
     setupFiles: ["./worker/test-setup.js"],

@@ -13,7 +13,7 @@
 // leaderboard.test.js.
 
 import { getLeaderboard } from "./stats-api.js";
-import { fmtPpm, fmtPoints, fmtRelative, escapeHtml } from "./race-format.js";
+import { fmtPpm, fmtPoints, fmtRelative, escapeHtml, titleCase, createSelectionTicket } from "./race-format.js";
 import { periodStartMs } from "./leaderboard-period.js";
 
 // ---------- pure helpers ----------
@@ -36,12 +36,6 @@ const PERIODS = [
 /** Cache/identity key for one board. */
 function boardKey(difficulty, period) {
   return `${difficulty}:${period}`;
-}
-
-/** "easy" → "Easy". */
-function titleCase(s) {
-  if (!s) return "";
-  return s[0].toUpperCase() + s.slice(1);
 }
 
 /**
@@ -231,7 +225,7 @@ export function mountLeaderboard(host, initial = {}) {
   // the ticket of a slower board still in flight — otherwise a cached Easy
   // painted between a Hard request and its response leaves Hard's ticket
   // current, and Hard's rows land under the Easy tab.
-  let currentSelection = 0;
+  const selection = createSelectionTicket();
 
   function syncTabs() {
     for (const btn of host.querySelectorAll("[data-difficulty]")) {
@@ -255,7 +249,7 @@ export function mountLeaderboard(host, initial = {}) {
 
   async function load() {
     syncTabs();
-    const ticket = ++currentSelection;
+    const ticket = selection.next();
     const key = boardKey(difficulty, period);
     const cached = cache.get(key);
     if (cached && !isStaleBoard(cached, Date.now())) {
@@ -276,10 +270,10 @@ export function mountLeaderboard(host, initial = {}) {
     try {
       const board = await getLeaderboard({ difficulty, period });
       cache.set(key, board);
-      if (ticket !== currentSelection) return;
+      if (!selection.isCurrent(ticket)) return;
       paint(board);
     } catch (err) {
-      if (ticket !== currentSelection) return;
+      if (!selection.isCurrent(ticket)) return;
       // Best-effort, like every other read on this screen: the lobby stays
       // usable and the racer is told the board specifically is missing.
       console.warn("[leaderboard] load failed", err);
