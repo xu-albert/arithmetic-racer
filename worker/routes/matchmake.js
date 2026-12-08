@@ -14,6 +14,7 @@
 import { allowRequest } from "../rate-limit.js";
 import { MAX_DEVICE_ID_LENGTH } from "../race-result-store.js";
 import { issueAdmissionPass } from "../../server/admission-pass.js";
+import { canBindDevice, formatDeviceBindSetCookie, issueDeviceBindCookieValue } from "../device-proof.js";
 
 const DIFFICULTIES = new Set(["easy", "medium", "hard"]);
 // Native rate-limit binding periods are 10 or 60s only; must match wrangler.jsonc.
@@ -57,7 +58,17 @@ export async function handleMatchmakeJoin(request, env) {
 
   try {
     const admissionPass = await issueAdmissionPass(env, roomId, "public");
-    return Response.json({ roomId, mode: "public", difficulty, admissionPass });
+    const headers = new Headers();
+    try {
+      const bindCheck = await canBindDevice(env, request, device_id);
+      if (bindCheck.allowed && !bindCheck.existing) {
+        const { value } = await issueDeviceBindCookieValue(env, device_id);
+        headers.set("set-cookie", formatDeviceBindSetCookie(value, request));
+      }
+    } catch {
+      // Non-fatal if device-proof lookup or signing is unavailable.
+    }
+    return Response.json({ roomId, mode: "public", difficulty, admissionPass }, { headers });
   } catch {
     return Response.json({ error: "admission_unavailable" }, { status: 503 });
   }

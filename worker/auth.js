@@ -85,6 +85,9 @@ import { sendResetEmail, sendWelcomeEmail } from "./email.js";
 import { validateUsernameSync } from "./username-validator.js";
 import { logError, logWarn, KINDS } from "./logger.js";
 import { MAX_DEVICE_ID_LENGTH } from "./race-result-store.js";
+import { verifyDeviceClaimProof } from "./device-proof.js";
+
+export const MIN_AUTH_SECRET_LENGTH = 32;
 
 // The error codes a refused OAuth sign-in reaches the client with. The
 // client's mapAuthError (public/src/auth.js) turns each into the explanation.
@@ -209,6 +212,14 @@ export function _resetAuthCache() {
  * @returns {ReturnType<typeof betterAuth>}
  */
 export function getAuth(env) {
+  // Fail closed when BETTER_AUTH_SECRET is missing or too short: NODE_ENV is
+  // undefined in workerd, so better-auth's own production check never fires
+  // and it would otherwise fall back to a public default signing secret.
+  const secret = env?.BETTER_AUTH_SECRET;
+  if (typeof secret !== "string" || secret.length < MIN_AUTH_SECRET_LENGTH) {
+    throw new Error(`BETTER_AUTH_SECRET must be configured and at least ${MIN_AUTH_SECRET_LENGTH} characters`);
+  }
+
   // Requests whose OAuth sign-in a create hook refused, mapped to the reason,
   // so the after hook can name the reason better-auth's own error redirect drops.
   const refusals = new WeakMap();
@@ -245,7 +256,7 @@ export function getAuth(env) {
     // `batch`, `exec`, and `prepare`) and uses its built-in D1SqliteDialect.
     database: env.DB,
 
-    secret: env.BETTER_AUTH_SECRET,
+    secret,
 
     // Set via wrangler.jsonc vars for prod and preview (and overridden in
     // .dev.vars for local wrangler dev) so non-`/api/auth/*` session lookups
@@ -253,6 +264,20 @@ export function getAuth(env) {
     baseURL: env.BETTER_AUTH_URL,
 
     trustedOrigins: buildTrustedOrigins(env.BETTER_AUTH_URL, { includeAppleOrigin: hasAppleWeb }),
+
+    // NODE_ENV is undefined in workerd, which leaves better-auth's built-in
+    // rate limiter off by default. Enable it explicitly and key it on
+    // Cloudflare's trusted client IP header (grouped by /64 for IPv6) rather
+    // than spoofable x-forwarded-for.
+    advanced: {
+      ipAddress: {
+        ipAddressHeaders: ["cf-connecting-ip"],
+        ipv6Subnet: 64,
+      },
+    },
+    rateLimit: {
+      enabled: true,
+    },
 
     // Enables Authorization: Bearer <token> alongside cookies for native mobile
     // HTTP and WebSocket upgrades, while emitting `set-auth-token` on sign-in
@@ -375,9 +400,13 @@ export function getAuth(env) {
             if (path !== "/sign-up/email") return;
 
             const deviceId = ctx?.body?.deviceId;
-            if (deviceId) {
+            const claimProof = ctx?.body?.claimProof;
+            if (deviceId && claimProof) {
               try {
-                await runClaim(env, user.id, deviceId, { source: "signup" });
+                const verified = await verifyDeviceClaimProof(ctx?.request, env, { deviceId, claimProof });
+                if (verified) {
+                  await runClaim(env, user.id, deviceId, { source: "signup" });
+                }
               } catch (err) {
                 // Don't fail signup if claim has a hiccup; log and move on.
                 logError(KINDS.CLAIM_FAILED, err, { trigger: "signup", userId: user.id });

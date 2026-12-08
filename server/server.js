@@ -12,6 +12,7 @@
 import { routePartykitRequest } from "partyserver";
 import { handleRaceResult } from "../worker/routes/race-result.js";
 import { handleGetMe, handleGetMyRaces, handlePostUsername, handleByDevice } from "../worker/routes/me.js";
+import { handleDeviceProof } from "../worker/routes/device-proof.js";
 import { getAuthInstance } from "../worker/auth.js";
 import { readSessionUser } from "../worker/session.js";
 import { handleMatchmakeJoin } from "../worker/routes/matchmake.js";
@@ -75,6 +76,9 @@ export default {
     }
     if (pathname === "/api/me/username" && request.method === "POST") {
       return handlePostUsername(request, env);
+    }
+    if (pathname === "/api/device-proof" && request.method === "POST") {
+      return handleDeviceProof(request, env);
     }
     if (pathname.startsWith("/api/stats/by-device/") && request.method === "GET") {
       return handleByDevice(request, env);

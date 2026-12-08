@@ -74,10 +74,11 @@
 
 /**
  * POST /api/me/username  (requires session cookie or Bearer token)
- * Body: { username: string, deviceId?: string }
- *   The optional deviceId is used by the OAuth signup flow to claim recent
- *   anon races (runClaim in worker/auth.js) on first-username-set; ignored on
- *   subsequent renames.
+ * Body: { username: string, deviceId?: string, claimProof?: string }
+ *   The optional deviceId + short-lived server-minted claimProof (paired with
+ *   the browser's HttpOnly `ar_device_bind` cookie) are used by the OAuth
+ *   signup flow to claim recent anon races (runClaim in worker/auth.js) on
+ *   first-username-set; ignored on subsequent renames or when proof fails.
  * Response (200): { username: string }
  * Response (400): { error: 'taken' | 'banned' | 'reserved' | 'invalid_format' }
  * Response (401): if no session.
@@ -161,11 +162,24 @@
  */
 
 /**
- * GET /api/stats/by-device/:device_id   (no auth)
+ * POST /api/device-proof
+ * Body: { deviceId: string }
+ *   Binds a brand-new device_id (zero recorded races in D1) or refreshes an
+ *   already-bound browser's HttpOnly `ar_device_bind` cookie and returns a
+ *   short-lived `claimProof` tied to both `deviceId` and the cookie's `bindId`.
+ * Response (200): { claimProof: string, expiresInMs: number }  (Cache-Control: no-store)
+ * Response (400): { error: 'invalid_body' | 'invalid_device_id' }
+ * Response (403): { error: 'device_proof_denied' } when device_id already has
+ *   recorded races and the request lacks a valid binding cookie for it.
+ */
+
+/**
+ * GET /api/stats/by-device/:device_id   (requires HttpOnly `ar_device_bind` cookie for :device_id)
  * Counts only rows with user_id IS NULL — i.e., still-anonymous races.
  * After a claim, the rows it moved have user_id set and stop counting here;
  * rows older than the claim window (CLAIM_WINDOW_MS) stay anonymous and still
- * count.
+ * count. Returns 401 when the request does not carry a valid binding cookie
+ * for `:device_id`.
  *
  * @typedef {Object} ByDeviceStats
  * @property {number} total_races

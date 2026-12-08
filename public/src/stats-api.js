@@ -74,8 +74,30 @@ export async function getLeaderboard({ difficulty, period = "all", limit } = {})
   return res.json();
 }
 
+export async function requestDeviceProof(deviceId) {
+  if (!deviceId) return null;
+  const res = await fetch("/api/device-proof", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    credentials: "include",
+    body: JSON.stringify({ deviceId }),
+  });
+  if (!res.ok) return null;
+  return res.json().catch(() => null);
+}
+
 export async function getStatsByDevice(deviceId) {
-  const res = await fetch(`/api/stats/by-device/${encodeURIComponent(deviceId)}`);
+  const url = `/api/stats/by-device/${encodeURIComponent(deviceId)}`;
+  let res = await fetch(url, { credentials: "include" });
+  if (res.status === 401) {
+    // A brand-new browser has no HttpOnly binding cookie yet; bind it once
+    // before retrying. Devices with pre-existing rows on another browser are
+    // refused by /api/device-proof and stay 401.
+    const bound = await requestDeviceProof(deviceId).catch(() => null);
+    if (bound) {
+      res = await fetch(url, { credentials: "include" });
+    }
+  }
   if (!res.ok) throw new Error(`by-device ${res.status}`);
   return res.json();
 }

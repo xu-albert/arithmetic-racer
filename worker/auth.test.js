@@ -603,4 +603,38 @@ describe("getAuthInstance isolate cache, BETTER_AUTH_URL, and trustedOrigins", (
     const body = await res.json();
     expect(body.code).toBe("USERNAME_IS_ALREADY_TAKEN");
   }, PASSWORD_TEST_TIMEOUT_MS);
+
+  it("fails closed when BETTER_AUTH_SECRET is missing or shorter than 32 characters (ar-sec §1.3)", () => {
+    expect(() => getAuth({ ...authEnv, BETTER_AUTH_SECRET: undefined })).toThrow(/BETTER_AUTH_SECRET/);
+    expect(() => getAuth({ ...authEnv, BETTER_AUTH_SECRET: "" })).toThrow(/BETTER_AUTH_SECRET/);
+    expect(() => getAuth({ ...authEnv, BETTER_AUTH_SECRET: "short-secret-31-chars-012345678" })).toThrow(
+      /BETTER_AUTH_SECRET/,
+    );
+  });
+
+  it("enables better-auth rate limiting explicitly and enforces 429 on cf-connecting-ip (ar-sec §1.2)", async () => {
+    const rateLimitedAuth = getAuth(authEnv);
+    const ctx = await rateLimitedAuth.$context;
+    expect(ctx.rateLimit.enabled).toBe(true);
+
+    // /sign-in/email carries better-auth's built-in 3 req / 10s special rule.
+    // Sending 4 requests from the same cf-connecting-ip must trigger 429 even
+    // when NODE_ENV is undefined in workerd.
+    const statuses = [];
+    for (let i = 0; i < 4; i++) {
+      const res = await rateLimitedAuth.handler(
+        new Request(`${ORIGIN}/api/auth/sign-in/email`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            origin: ORIGIN,
+            "cf-connecting-ip": "203.0.113.42",
+          },
+          body: JSON.stringify({ email: "nobody@example.com", password: "wrong-password" }),
+        }),
+      );
+      statuses.push(res.status);
+    }
+    expect(statuses[3]).toBe(429);
+  });
 });

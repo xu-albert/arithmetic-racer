@@ -7,6 +7,11 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
 import { getAuth, runClaim, CLAIM_WINDOW_MS } from "./auth.js";
+import {
+  DEVICE_BIND_COOKIE,
+  issueDeviceBindCookieValue,
+  issueDeviceClaimProof,
+} from "./device-proof.js";
 import { MAX_DEVICE_ID_LENGTH } from "./race-result-store.js";
 import { handlePostUsername } from "./routes/me.js";
 import { _setTestUserId } from "./session.js";
@@ -180,25 +185,34 @@ describe("runClaim log", () => {
   });
 });
 
+async function proofFor(deviceId, opts = {}) {
+  const { value, bindId } = await issueDeviceBindCookieValue(env, deviceId, opts);
+  const claimProof = await issueDeviceClaimProof(env, deviceId, bindId, opts);
+  return { cookie: `${DEVICE_BIND_COOKIE}=${value}`, claimProof };
+}
+
 describe("POST /api/me/username claim", () => {
-  function post(body) {
+  function post(body, cookie) {
+    const headers = { "content-type": "application/json" };
+    if (cookie) headers.cookie = cookie;
     return handlePostUsername(
       new Request("http://x/api/me/username", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers,
         body: JSON.stringify(body),
       }),
       env,
     );
   }
 
-  it("claims recent races on first-username-set and logs it as that source", async () => {
+  it("claims recent races on first-username-set with a valid browser proof and logs it", async () => {
     await seedUser("u1");
     _setTestUserId("u1");
     const recent = await seedRace({ played_at: Date.now() - 60_000 });
     const stale = await seedRace({ played_at: Date.now() - CLAIM_WINDOW_MS - 60_000 });
+    const { cookie, claimProof } = await proofFor("dev-1");
 
-    const res = await post({ username: "Alice", deviceId: "dev-1" });
+    const res = await post({ username: "Alice", deviceId: "dev-1", claimProof }, cookie);
 
     expect(res.status).toBe(200);
     expect(await ownerOf(recent)).toBe("u1");
@@ -214,12 +228,34 @@ describe("POST /api/me/username claim", () => {
     });
   });
 
+  it("refuses to claim without a valid browser-bound proof while still setting the username", async () => {
+    await seedUser("u1");
+    _setTestUserId("u1");
+    const recent = await seedRace({ played_at: Date.now() - 60_000 });
+    const { claimProof } = await proofFor("dev-1");
+
+    // Raw deviceId alone (no proof, no cookie) must not claim.
+    const res = await post({ username: "Alice", deviceId: "dev-1" });
+    expect(res.status).toBe(200);
+    expect(await ownerOf(recent)).toBeNull();
+    expect(await claimRows()).toEqual([]);
+
+    // Claim proof without the matching browser cookie must not claim either.
+    await seedUser("u2");
+    _setTestUserId("u2");
+    const res2 = await post({ username: "Bob", deviceId: "dev-1", claimProof });
+    expect(res2.status).toBe(200);
+    expect(await ownerOf(recent)).toBeNull();
+    expect(await claimRows()).toEqual([]);
+  });
+
   it("runs no claim, and logs none, on a later rename", async () => {
     await seedUser("u1", "Alice");
     _setTestUserId("u1");
     await seedRace({ played_at: Date.now() - 60_000 });
+    const { cookie, claimProof } = await proofFor("dev-1");
 
-    const res = await post({ username: "Bobby", deviceId: "dev-1" });
+    const res = await post({ username: "Bobby", deviceId: "dev-1", claimProof }, cookie);
 
     expect(res.status).toBe(200);
     expect(await claimRows()).toEqual([]);
@@ -227,20 +263,22 @@ describe("POST /api/me/username claim", () => {
 });
 
 describe("email/password signup claim", () => {
-  it("claims recent races from the signup body's deviceId and logs it as a signup", async () => {
+  it("claims recent races with a valid browser-bound proof and logs it as a signup", async () => {
     const recent = await seedRace({ played_at: Date.now() - 60_000 });
     const stale = await seedRace({ played_at: Date.now() - CLAIM_WINDOW_MS - 60_000 });
+    const { cookie, claimProof } = await proofFor("dev-1");
 
     const res = await getAuth(env).handler(
       new Request("http://localhost/api/auth/sign-up/email", {
         method: "POST",
-        headers: { "content-type": "application/json", origin: "http://localhost" },
+        headers: { "content-type": "application/json", origin: "http://localhost", cookie },
         body: JSON.stringify({
           email: "carol@example.com",
           password: "correct-horse-battery",
           name: "Carol",
           username: "Carol",
           deviceId: "dev-1",
+          claimProof,
         }),
       }),
     );
@@ -260,5 +298,27 @@ describe("email/password signup claim", () => {
       claimed: 1,
       left_unclaimed: 1,
     });
+  });
+
+  it("skips claiming on email/password signup when proof or browser cookie is missing", async () => {
+    const recent = await seedRace({ played_at: Date.now() - 60_000 });
+
+    const res = await getAuth(env).handler(
+      new Request("http://localhost/api/auth/sign-up/email", {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: "http://localhost" },
+        body: JSON.stringify({
+          email: "dave@example.com",
+          password: "correct-horse-battery",
+          name: "Dave",
+          username: "Dave",
+          deviceId: "dev-1",
+        }),
+      }),
+    );
+
+    expect(res.status).toBe(200);
+    expect(await ownerOf(recent)).toBeNull();
+    expect(await claimRows()).toEqual([]);
   });
 });
