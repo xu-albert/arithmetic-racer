@@ -1,13 +1,15 @@
-// Client half of the superhuman-pace verification (server/captcha.js).
+// Client half of the superhuman-pace Cloudflare Turnstile verification
+// (server/captcha.js).
 //
 // Pure: no DOM and no socket. It takes the room's two verification messages in
 // and calls back with what should be on screen, which is what lets the banner
 // live above every screen instead of inside the race — a challenge outlives the
 // race screen and has to survive a reload onto the room lobby.
 //
-// The server is the only grader. This tracks nothing but which problem is on
-// screen and how long is left, and it never decides an outcome: the one verdict
-// it can produce on its own says exactly that it could not get one.
+// The server is the only verifier. This tracks nothing but the active
+// challenge parameters and how long is left, and it never decides an outcome:
+// the one verdict it can produce on its own says exactly that it could not get
+// one.
 
 // How long past the deadline to keep waiting before giving up on a verdict, so
 // a message already in flight still wins.
@@ -27,6 +29,9 @@ export function verdictMessage({ verified, counts, reason }) {
   if (reason === 'captcha_superseded') {
     return 'A new race started before you finished verifying — the last race won\'t appear on leaderboards.';
   }
+  if (reason === 'captcha_unconfigured') {
+    return 'Human verification is temporarily unavailable — this race won\'t appear on leaderboards.';
+  }
   return 'Verification failed — this race won\'t appear on leaderboards.';
 }
 
@@ -36,7 +41,7 @@ export function verdictMessage({ verified, counts, reason }) {
  * @param {(view: object|null) => void} opts.onChange - null means "show nothing"
  */
 export function createCaptchaSession({ send, onChange }) {
-  let challenge = null; // { problems, index, endsAt }
+  let challenge = null; // { siteKey, challengeId, action, endsAt, submitted }
   let tick = null;
   let notice = null;
 
@@ -49,14 +54,16 @@ export function createCaptchaSession({ send, onChange }) {
   }
 
   function view() {
-    const answered = challenge.index >= challenge.problems.length;
     const msLeft = challenge.endsAt - Date.now();
     return {
-      title: `That pace was superhuman — solve ${challenge.problems.length} quick problems to verify your race.`,
-      problem: answered ? 'Checking…' : challenge.problems[challenge.index].problem,
-      secondsLeft: answered || msLeft <= 0 ? null : Math.ceil(msLeft / 1000),
+      title: 'That pace was superhuman — complete a quick human check to verify your race.',
+      status: challenge.submitted ? 'Checking…' : null,
+      siteKey: challenge.siteKey,
+      challengeId: challenge.challengeId,
+      action: challenge.action,
+      secondsLeft: challenge.submitted || msLeft <= 0 ? null : Math.ceil(msLeft / 1000),
       message: null,
-      answering: !answered,
+      verifying: !challenge.submitted,
     };
   }
 
@@ -66,7 +73,16 @@ export function createCaptchaSession({ send, onChange }) {
     if (!challenge) return;
     challenge = null;
     stopTick();
-    onChange({ title: null, problem: null, secondsLeft: null, message, answering: false });
+    onChange({
+      title: null,
+      status: null,
+      siteKey: null,
+      challengeId: null,
+      action: null,
+      secondsLeft: null,
+      message,
+      verifying: false,
+    });
     notice = setTimeout(() => { notice = null; onChange(null); }, NOTICE_MS);
   }
 
@@ -87,26 +103,52 @@ export function createCaptchaSession({ send, onChange }) {
      * budget either way, so both are handled by starting from what arrived.
      */
     receive(msg) {
-      if (msg?.type === 'captcha') {
+      if (msg?.type === 'captcha' && msg.provider === 'turnstile' && typeof msg.siteKey === 'string') {
         stopNotice();
         stopTick();
-        challenge = { problems: msg.problems, index: 0, endsAt: Date.now() + msg.remainingMs };
+        challenge = {
+          siteKey: msg.siteKey,
+          challengeId: msg.challengeId ?? null,
+          action: msg.action ?? 'race-verify',
+          endsAt: Date.now() + msg.remainingMs,
+          submitted: false,
+        };
         onChange(view());
         tick = setInterval(onTick, 1000);
         return true;
       }
       if (msg?.type === 'captcha-result') {
+        // An unconfigured server fails closed without sending a Turnstile
+        // offer first; surface that notice. Late verdicts after a self-settle
+        // are ignored by settle().
+        if (!challenge && msg.reason === 'captcha_unconfigured') {
+          stopNotice();
+          onChange({
+            title: null,
+            status: null,
+            siteKey: null,
+            challengeId: null,
+            action: null,
+            secondsLeft: null,
+            message: verdictMessage(msg),
+            verifying: false,
+          });
+          notice = setTimeout(() => { notice = null; onChange(null); }, NOTICE_MS);
+          return true;
+        }
         settle(verdictMessage(msg));
         return true;
       }
       return false;
     },
 
-    /** Send one answer to the server, which grades it. Ignored when idle. */
-    submit(raw) {
-      if (!challenge || challenge.index >= challenge.problems.length) return false;
-      send({ type: 'captcha-answer', value: raw });
-      challenge.index += 1;
+    /** Send a Turnstile token to the server, which verifies it. Ignored when idle or already sent. */
+    submitToken(token) {
+      if (!challenge || challenge.submitted) return false;
+      const trimmed = typeof token === 'string' ? token.trim() : '';
+      if (!trimmed) return false;
+      send({ type: 'captcha-token', token: trimmed });
+      challenge.submitted = true;
       onChange(view());
       return true;
     },

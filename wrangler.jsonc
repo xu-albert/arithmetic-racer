@@ -21,7 +21,12 @@
     "head_sampling_rate": 1
   },
   // Runtime secrets configured out-of-band via `wrangler secret put` (never committed):
-  //   BETTER_AUTH_SECRET, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, RESEND_API_KEY, ADMIN_TOKEN
+  //   BETTER_AUTH_SECRET, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, RESEND_API_KEY, ADMIN_TOKEN,
+  //   TURNSTILE_SECRET_KEY
+  // Optional Cloudflare Turnstile public site key (active verification activates only when
+  // both TURNSTILE_SITE_KEY and TURNSTILE_SECRET_KEY are set; otherwise superhuman finishes
+  // fail closed as captcha_unconfigured):
+  //   TURNSTILE_SITE_KEY
   // Optional Sign in with Apple secrets (provider activates only when configured):
   //   APPLE_CLIENT_ID, APPLE_CLIENT_SECRET, APPLE_APP_BUNDLE_ID
   "vars": {
@@ -157,8 +162,9 @@
         "enabled": true,
         "head_sampling_rate": 1
       },
-      // Mirrors top-level secret set via `wrangler secret put --env preview`,
-      // including optional Sign in with Apple secrets:
+      // Mirrors top-level secrets/vars set via `wrangler secret put --env preview`,
+      // including Cloudflare Turnstile (TURNSTILE_SITE_KEY, TURNSTILE_SECRET_KEY) and
+      // optional Sign in with Apple secrets:
       //   APPLE_CLIENT_ID, APPLE_CLIENT_SECRET, APPLE_APP_BUNDLE_ID
       "vars": {
         "BETTER_AUTH_URL": "https://arithmetic-racer-preview.albertwxu.workers.dev"

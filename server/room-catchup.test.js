@@ -537,9 +537,11 @@ describe("catch-up and active verification", () => {
       const challenge = room.state.captchaChallenges?.[player.id];
       expect(challenge).toBeTruthy();
       const msg = guest.lastOf("captcha");
-      expect(msg).toBeTruthy();
-      expect(msg.problems).toHaveLength(challenge.count);
-      for (const p of msg.problems) expect(Object.keys(p)).toEqual(["problem"]);
+      expect(msg).toMatchObject({
+        type: "captcha",
+        provider: "turnstile",
+        challengeId: challenge.id,
+      });
 
       // The race ends at a human pace for the host; the held row is not
       // written by race end, and passing the challenge records it clean.

@@ -19,7 +19,7 @@
  * hard 12 — the "typical human" pace the bots are tuned around): that pace
  * lands mid-"Racer" on every tier, the fast bot tier (1.4×) lands in
  * "Speedster", and the slow one (0.55×) in "Cruiser". The top band sits well
- * under the 500 ms/problem captcha trigger (120 PPM, worker/plausibility.js)
+ * under the 650 ms/problem captcha trigger (~92 PPM, worker/plausibility.js)
  * on every tier, so it is reachable by an honest racer. levels.test.js pins
  * those relationships, so retuning the bots flags the ladders for a look.
  */

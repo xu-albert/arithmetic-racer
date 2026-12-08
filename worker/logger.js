@@ -32,6 +32,8 @@ export const KINDS = {
   RACE_RESULT_RATE_LIMITED: "race_result_rate_limited",
   APPLE_REVOKE_FAILED: "apple_revoke_failed",
   APPLE_REVOKE_SKIPPED: "apple_revoke_skipped",
+  TURNSTILE_NOT_CONFIGURED: "turnstile_not_configured",
+  TURNSTILE_VERIFY_FAILED: "turnstile_verify_failed",
 };
 
 /**

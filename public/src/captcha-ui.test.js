@@ -5,78 +5,42 @@ import { attachCaptchaUI } from './captcha-ui.js';
 function makeFakeEl(tag = 'div') {
   const classes = new Set();
   const attrs = new Map();
-  const listeners = new Map();
   const el = {
     tag,
     id: '',
     children: [],
-    dataset: {},
-    className: '',
-    value: '',
-    type: '',
-    inputMode: '',
-    autocomplete: '',
-    readOnly: false,
-    disabled: false,
+    get className() { return [...classes].join(' '); },
+    set className(v) {
+      classes.clear();
+      for (const c of String(v).split(/\s+/).filter(Boolean)) classes.add(c);
+    },
     textContent: '',
-    focused: 0,
     removed: false,
     classList: {
       add: (...cs) => cs.forEach((c) => classes.add(c)),
       remove: (...cs) => cs.forEach((c) => classes.delete(c)),
       contains: (c) => classes.has(c),
-      toggle: (c, on) => {
-        const want = on === undefined ? !classes.has(c) : Boolean(on);
-        if (want) classes.add(c);
-        else classes.delete(c);
-        return want;
-      },
     },
     setAttribute(k, v) { attrs.set(k, String(v)); },
     getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
-    hasAttribute(k) { return attrs.has(k); },
-    removeAttribute(k) { attrs.delete(k); },
     append(...kids) { el.children.push(...kids); },
     appendChild(kid) { el.children.push(kid); return kid; },
     remove() { el.removed = true; },
-    focus() { el.focused++; },
-    addEventListener(type, fn) {
-      if (!listeners.has(type)) listeners.set(type, new Set());
-      listeners.get(type).add(fn);
-    },
-    removeEventListener(type, fn) {
-      listeners.get(type)?.delete(fn);
-    },
-    dispatch(type, event = {}) {
-      let prevented = false;
-      const ev = {
-        ...event,
-        preventDefault() { prevented = true; },
-        get defaultPrevented() { return prevented; },
-      };
-      for (const fn of [...(listeners.get(type) ?? [])]) fn(ev);
-      return ev;
-    },
   };
   return el;
 }
 
-describe('attachCaptchaUI with touch numeric keypad', () => {
+describe('attachCaptchaUI with Cloudflare Turnstile', () => {
   let body;
 
-  function installEnv({ coarse }) {
+  function installEnv() {
     body = makeFakeEl('body');
     globalThis.document = {
       body,
+      head: makeFakeEl('head'),
       createElement: (tag) => makeFakeEl(tag),
     };
-    globalThis.window = {
-      matchMedia: () => ({
-        matches: coarse,
-        addEventListener: () => {},
-        removeEventListener: () => {},
-      }),
-    };
+    globalThis.window = {};
   }
 
   function makeClient() {
@@ -91,6 +55,7 @@ describe('attachCaptchaUI with touch numeric keypad', () => {
   }
 
   beforeEach(() => {
+    installEnv();
     mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 10_000 });
   });
 
@@ -100,91 +65,86 @@ describe('attachCaptchaUI with touch numeric keypad', () => {
     delete globalThis.window;
   });
 
-  test('lets a mobile touch player solve all 3 captcha problems via the custom keypad', () => {
-    installEnv({ coarse: true });
+  test('mounts Turnstile widget on offer, submits token on callback, and removes widget on settle', async () => {
     const client = makeClient();
-    const cleanup = attachCaptchaUI({ client });
+    const rendered = [];
+    const removed = [];
+    const fakeTurnstile = {
+      render(container, opts) {
+        rendered.push({ container, opts });
+        return 'widget-1';
+      },
+      remove(id) {
+        removed.push(id);
+      },
+    };
+    const cleanup = attachCaptchaUI({
+      client,
+      loadTurnstile: async () => fakeTurnstile,
+    });
 
     const banner = body.children[0];
     assert.equal(banner.id, 'captcha-banner');
-    const inputEl = banner.children.find((c) => c.className === 'captcha-input');
-    const keypadEl = banner.children.find((c) => c.className.includes('captcha-keypad'));
-    const keyBtn = (k) => keypadEl.children.find((b) => b.dataset.key === k);
+    assert.equal(banner.classList.contains('hidden'), true);
+    const widgetEl = banner.children.find((c) => c.className.includes('captcha-widget'));
+    const statusEl = banner.children.find((c) => c.className === 'captcha-status');
 
-    // Initially hidden and disabled, with touch soft-keyboard suppression active.
-    assert.equal(keypadEl.classList.contains('hidden'), true);
-    assert.equal(inputEl.inputMode, 'none');
-    assert.equal(inputEl.readOnly, true);
-
-    // Server offers a 3-problem verification challenge.
     client.receive({
       type: 'captcha',
-      problems: [{ problem: '7 × 8' }, { problem: '9 + 4' }, { problem: '12 ÷ 3' }],
-      remainingMs: 12_000,
+      provider: 'turnstile',
+      siteKey: '1x00000000000000000000AA',
+      challengeId: 'chal-42',
+      action: 'race-verify',
+      remainingMs: 60_000,
     });
+    await Promise.resolve();
 
     assert.equal(banner.classList.contains('hidden'), false);
-    assert.equal(keypadEl.classList.contains('hidden'), false);
-    assert.equal(keypadEl.classList.contains('is-disabled'), false);
+    assert.equal(widgetEl.classList.contains('hidden'), false);
+    assert.equal(rendered.length, 1);
+    assert.equal(rendered[0].container, widgetEl);
+    assert.equal(rendered[0].opts.sitekey, '1x00000000000000000000AA');
+    assert.equal(rendered[0].opts.action, 'race-verify');
+    assert.equal(rendered[0].opts.cData, 'chal-42');
 
-    // Problem 1: 56 via keypad taps + explicit Submit.
-    keyBtn('5').dispatch('pointerdown', { button: 0 });
-    keyBtn('6').dispatch('pointerdown', { button: 0 });
-    assert.equal(inputEl.value, '56');
-    assert.equal(client.sent.length, 0, 'no auto-submit in captcha');
-    keyBtn('submit').dispatch('pointerdown', { button: 0 });
-    assert.equal(inputEl.value, '');
+    // Completing Turnstile invokes callback with a token.
+    rendered[0].opts.callback('turnstile-tok-xyz');
 
-    // Problem 2: typo 19 -> backspace -> 3 -> 13 -> Submit.
-    keyBtn('1').dispatch('pointerdown', { button: 0 });
-    keyBtn('9').dispatch('pointerdown', { button: 0 });
-    keyBtn('backspace').dispatch('pointerdown', { button: 0 });
-    keyBtn('3').dispatch('pointerdown', { button: 0 });
-    keyBtn('submit').dispatch('pointerdown', { button: 0 });
+    assert.deepEqual(client.sent, [{ type: 'captcha-token', token: 'turnstile-tok-xyz' }]);
+    assert.equal(widgetEl.classList.contains('hidden'), true);
+    assert.equal(statusEl.textContent, 'Checking…');
+    assert.deepEqual(removed, ['widget-1']);
 
-    // Problem 3: 4 via hardware keyboard passthrough + Enter (iPad keyboard).
-    inputEl.dispatch('keydown', { key: '4' });
-    inputEl.dispatch('keydown', { key: 'Enter' });
-
-    assert.deepEqual(client.sent, [
-      { type: 'captcha-answer', value: '56' },
-      { type: 'captcha-answer', value: '13' },
-      { type: 'captcha-answer', value: '4' },
-    ]);
-
-    // After the 3rd answer, view enters "Checking…" and hides/disables keypad.
-    assert.equal(inputEl.classList.contains('hidden'), true);
-    assert.equal(keypadEl.classList.contains('hidden'), true);
-    assert.equal(keypadEl.classList.contains('is-disabled'), true);
-
-    // Settling verdict keeps keypad hidden until notice clears.
+    // Server confirms pass.
     client.receive({ type: 'captcha-result', verified: true });
-    assert.equal(keypadEl.classList.contains('hidden'), true);
+    assert.equal(banner.children.find((c) => c.className === 'captcha-text').textContent, 'Verified — your race counts.');
 
     cleanup();
     assert.equal(banner.removed, true);
   });
 
-  test('keeps desktop Enter-key flow untouched when pointer is fine', () => {
-    installEnv({ coarse: false });
+  test('shows helpful message when Turnstile script fails to load', async () => {
     const client = makeClient();
-    const cleanup = attachCaptchaUI({ client });
+    const cleanup = attachCaptchaUI({
+      client,
+      loadTurnstile: async () => { throw new Error('blocked'); },
+    });
 
     const banner = body.children[0];
-    const inputEl = banner.children.find((c) => c.className === 'captcha-input');
-    assert.equal(inputEl.inputMode, 'numeric');
-    assert.equal(inputEl.readOnly, false);
+    const statusEl = banner.children.find((c) => c.className === 'captcha-status');
 
     client.receive({
       type: 'captcha',
-      problems: [{ problem: '3 + 4' }],
-      remainingMs: 12_000,
+      provider: 'turnstile',
+      siteKey: '1x00000000000000000000AA',
+      challengeId: 'chal-99',
+      action: 'race-verify',
+      remainingMs: 60_000,
     });
+    await Promise.resolve();
+    await Promise.resolve();
 
-    inputEl.value = '7';
-    inputEl.dispatch('keydown', { key: 'Enter' });
-    assert.deepEqual(client.sent, [{ type: 'captcha-answer', value: '7' }]);
-    assert.equal(inputEl.value, '');
+    assert.match(statusEl.textContent, /Couldn't load the human check/);
     cleanup();
   });
 });

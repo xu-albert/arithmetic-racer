@@ -16,6 +16,8 @@ export default defineConfig({
           TEST_MIGRATIONS: migrations,
           BETTER_AUTH_SECRET: "test-better-auth-secret-0123456789",
           BETTER_AUTH_URL: "http://localhost",
+          TURNSTILE_SITE_KEY: "1x00000000000000000000AA",
+          TURNSTILE_SECRET_KEY: "1x0000000000000000000000000000000AA",
         },
       },
     }),
@@ -23,12 +25,23 @@ export default defineConfig({
   // Mirror of wrangler.jsonc's alias. wrangler's alias config doesn't
   // propagate to vitest-pool-workers' Vite resolution, so we set it here too.
   // See worker/username-validator.js for why obscenity needs aliasing.
+  // Inline/optimize obscenity for SSR so workerd never tries to resolve its
+  // nested CJS requires via filesystem paths (which breaks when the repo path
+  // contains spaces like "Application Support").
   resolve: {
     alias: {
       obscenity: "./node_modules/obscenity/dist/index.js",
     },
   },
   test: {
+    deps: {
+      optimizer: {
+        ssr: {
+          enabled: true,
+          include: ["obscenity"],
+        },
+      },
+    },
     // Every test file gets its own ephemeral D1, so the schema is applied per
     // file rather than once globally.
     setupFiles: ["./worker/test-setup.js"],

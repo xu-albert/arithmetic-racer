@@ -529,35 +529,24 @@ button[aria-pressed="true"]:hover {
   color: var(--navy-mute);
   line-height: 1.35;
 }
-#captcha-banner .captcha-problem {
-  margin-top: 0.6rem;
-  font-family: var(--font);
-  font-weight: 900;
-  font-size: 2.2rem;
-  color: var(--navy);
-  line-height: 1.1;
+#captcha-banner .captcha-widget {
+  margin-top: 0.85rem;
+  min-height: 65px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
-#captcha-banner .captcha-input {
-  margin-top: 0.7rem;
-  width: 100%;
-  max-width: 9rem;
-  padding: 0.5rem 0.6rem;
-  font-family: var(--font);
-  font-weight: 800;
-  font-size: 1.4rem;
-  text-align: center;
+#captcha-banner .captcha-status {
+  margin-top: 0.5rem;
+  font-size: 0.95rem;
+  font-weight: 700;
   color: var(--navy);
-  background: #ffffff;
-  border: 2px solid var(--hairline);
-  border-radius: 0.6rem;
-  font-variant-numeric: tabular-nums;
 }
-#captcha-banner .captcha-input:focus {
-  outline: none;
-  border-color: var(--yellow);
+#captcha-banner .captcha-status:empty {
+  display: none;
 }
 #captcha-banner .captcha-countdown {
-  margin-top: 0.4rem;
+  margin-top: 0.65rem;
   font-size: 1rem;
   font-weight: 700;
   color: var(--navy-mute);
@@ -700,8 +689,7 @@ button[aria-pressed="true"]:hover {
   margin: 0;
 }
 #answer-input[type="number"] { -moz-appearance: textfield; }
-#answer-input.keypad-bound,
-#captcha-banner .captcha-input.keypad-bound {
+#answer-input.keypad-bound {
   caret-color: transparent;
 }
 
@@ -1483,10 +1471,10 @@ button:disabled {
     pointer-events: none;
   }
 
-  /* Captcha overlay on touch devices: center comfortably with embedded 4x3 keypad */
+  /* Captcha overlay on touch devices: center comfortably with Turnstile widget */
   #captcha-banner {
     top: 50%;
-    width: min(92vw, 22rem);
+    width: min(92vw, 23rem);
     max-height: calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 1.5rem);
     overflow-y: auto;
     padding: 1rem 1rem calc(1rem + env(safe-area-inset-bottom, 0px));
@@ -1494,25 +1482,8 @@ button:disabled {
   #captcha-banner .captcha-text {
     font-size: 0.92rem;
   }
-  #captcha-banner .captcha-problem {
-    margin-top: 0.45rem;
-    font-size: 1.9rem;
-  }
-  #captcha-banner .captcha-input {
-    margin-top: 0.5rem;
-    font-size: 1.35rem;
-    padding: 0.35rem 0.55rem;
-  }
-  #captcha-banner .captcha-keypad {
-    margin: 0.55rem auto 0;
-    padding: 0.35rem;
-    gap: 0.35rem;
-    box-shadow: none;
-    background: #f4f7fb;
-  }
-  #captcha-banner .captcha-keypad .num-keypad__key {
-    min-height: 46px;
-    font-size: 1.3rem;
+  #captcha-banner .captcha-widget {
+    margin-top: 0.65rem;
   }
 
   #race-keypad.num-keypad {
