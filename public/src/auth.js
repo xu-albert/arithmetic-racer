@@ -33,12 +33,31 @@ const AUTH = "/api/auth";
 
 // ---- HTTP helpers -------------------------------------------------------
 
-async function signUpEmail({ email, password, username, deviceId }) {
+async function fetchClaimProof(deviceId) {
+  if (!deviceId) return null;
+  try {
+    const res = await fetch("/api/device-proof", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      credentials: "include",
+      body: JSON.stringify({ deviceId }),
+    });
+    if (!res.ok) return null;
+    const body = await res.json().catch(() => ({}));
+    return typeof body.claimProof === "string" ? body.claimProof : null;
+  } catch {
+    return null;
+  }
+}
+
+async function signUpEmail({ email, password, username, deviceId, claimProof }) {
+  const payload = { email, password, name: username, username, deviceId };
+  if (claimProof) payload.claimProof = claimProof;
   const res = await fetch(`${AUTH}/sign-up/email`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     credentials: "include",
-    body: JSON.stringify({ email, password, name: username, username, deviceId }),
+    body: JSON.stringify(payload),
   });
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
@@ -149,15 +168,17 @@ async function requestPasswordReset(email) {
 }
 
 async function setUsernameForOAuth(username) {
-  // Direct POST so we can include deviceId without mutating stats-api.js.
+  // Direct POST so we can include deviceId + short-lived claimProof without
+  // mutating stats-api.js's setUsername.
+  const deviceId = getOrCreateDeviceId();
+  const claimProof = await fetchClaimProof(deviceId);
+  const payload = { username, deviceId };
+  if (claimProof) payload.claimProof = claimProof;
   const res = await fetch("/api/me/username", {
     method: "POST",
     headers: { "content-type": "application/json" },
     credentials: "include",
-    body: JSON.stringify({
-      username,
-      deviceId: getOrCreateDeviceId(),
-    }),
+    body: JSON.stringify(payload),
   });
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
@@ -520,11 +541,14 @@ export function mountAuthModal(host) {
     const submitBtn = signupForm.querySelector("button[type='submit']");
     submitBtn.disabled = true;
     try {
+      const deviceId = getOrCreateDeviceId();
+      const claimProof = await fetchClaimProof(deviceId);
       await signUpEmail({
         email,
         password,
         username,
-        deviceId: getOrCreateDeviceId(),
+        deviceId,
+        claimProof,
       });
       closeModal();
       document.dispatchEvent(new CustomEvent("auth-changed", { detail: { reason: "signup" } }));

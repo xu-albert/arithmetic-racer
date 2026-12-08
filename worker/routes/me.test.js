@@ -17,6 +17,7 @@ import {
 } from "./me.js";
 import { _setTestUserId } from "../session.js";
 import { computePoints } from "../race-score.js";
+import { DEVICE_BIND_COOKIE, issueDeviceBindCookieValue } from "../device-proof.js";
 
 // --- helpers ---------------------------------------------------------------
 
@@ -678,12 +679,27 @@ describe("POST /api/me/username", () => {
 // --- GET /api/stats/by-device/:device_id ------------------------------------
 
 describe("GET /api/stats/by-device/:device_id", () => {
-  it("returns zeros for a device that has never raced", async () => {
-    const res = await handleByDevice(
-      makeRequest("http://x/api/stats/by-device/never-seen"),
-      env
-    );
+  async function boundRequest(deviceId, cookieDeviceId = deviceId) {
+    const { value } = await issueDeviceBindCookieValue(env, cookieDeviceId);
+    return makeRequest(`http://x/api/stats/by-device/${encodeURIComponent(deviceId)}`, {
+      headers: { cookie: `${DEVICE_BIND_COOKIE}=${value}` },
+    });
+  }
+
+  it("returns 401 when the request has no binding cookie or holds another device's cookie", async () => {
+    await seedRace(env, { device_id: "dev-1", difficulty: "easy", finished: 1, finish_time_ms: 20000 });
+
+    const bare = await handleByDevice(makeRequest("http://x/api/stats/by-device/dev-1"), env);
+    expect(bare.status).toBe(401);
+
+    const wrongDevice = await handleByDevice(await boundRequest("dev-1", "dev-2"), env);
+    expect(wrongDevice.status).toBe(401);
+  });
+
+  it("returns zeros for a bound device that has never raced", async () => {
+    const res = await handleByDevice(await boundRequest("never-seen"), env);
     expect(res.status).toBe(200);
+    expect(res.headers.get("cache-control")).toBe("private, no-store");
     expect(await res.json()).toEqual({
       total_races: 0,
       best_time_ms: null,
@@ -717,19 +733,13 @@ describe("GET /api/stats/by-device/:device_id", () => {
       finish_time_ms: 30000,
     });
 
-    const res1 = await handleByDevice(
-      makeRequest("http://x/api/stats/by-device/dev-1"),
-      env
-    );
+    const res1 = await handleByDevice(await boundRequest("dev-1"), env);
     const body1 = await res1.json();
     expect(body1.total_races).toBe(3);
     expect(body1.best_time_ms).toBe(20000);
     expect(body1.best_difficulty).toBe("easy");
 
-    const res2 = await handleByDevice(
-      makeRequest("http://x/api/stats/by-device/dev-2"),
-      env
-    );
+    const res2 = await handleByDevice(await boundRequest("dev-2"), env);
     const body2 = await res2.json();
     expect(body2.total_races).toBe(1);
     expect(body2.best_time_ms).toBe(30000);
@@ -752,10 +762,7 @@ describe("GET /api/stats/by-device/:device_id", () => {
       .bind("u1", r.id)
       .run();
 
-    const res = await handleByDevice(
-      makeRequest("http://x/api/stats/by-device/dev-1"),
-      env
-    );
+    const res = await handleByDevice(await boundRequest("dev-1"), env);
     expect(await res.json()).toEqual({
       total_races: 0,
       best_time_ms: null,

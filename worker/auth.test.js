@@ -37,12 +37,18 @@ const authEnv = {
 };
 
 let auth;
+// Distinct client IP per test so better-auth's enabled rate limiter isolates
+// tests from each other instead of sharing the fallback bucket.
+let testIpCounter = 0;
+let testClientIp = "198.51.100.1";
 // The identity Google's stubbed token endpoint vouches for next.
 let googleIdentity;
 // Every email the stubbed Resend endpoint was asked to send.
 let emails;
 
 beforeEach(async () => {
+  testIpCounter += 1;
+  testClientIp = `198.51.100.${(testIpCounter % 250) + 1}`;
   await env.DB.exec("DELETE FROM race_results");
   await env.DB.exec("DELETE FROM session");
   await env.DB.exec("DELETE FROM account");
@@ -104,8 +110,8 @@ function cookieHeader(jar) {
   return [...jar].map(([k, v]) => `${k}=${v}`).join("; ");
 }
 
-async function call(path, { method = "GET", body, jar = new Map() } = {}) {
-  const headers = { origin: ORIGIN };
+async function call(path, { method = "GET", body, jar = new Map(), ip = testClientIp } = {}) {
+  const headers = { origin: ORIGIN, "cf-connecting-ip": ip };
   if (body) headers["content-type"] = "application/json";
   if (jar.size) headers.cookie = cookieHeader(jar);
   const res = await auth.handler(
@@ -148,6 +154,8 @@ async function signInWithPassword(password = PASSWORD) {
  */
 async function googleRoundTrip(identity) {
   googleIdentity = identity;
+  testIpCounter += 1;
+  const ip = `198.51.100.${(testIpCounter % 250) + 1}`;
   const jar = new Map();
   const start = await call("/sign-in/social", {
     method: "POST",
@@ -157,11 +165,12 @@ async function googleRoundTrip(identity) {
       errorCallbackURL: GOOGLE_RETURN_URL,
     },
     jar,
+    ip,
   });
   expect(start.status).toBe(200);
   const { url } = await start.json();
   const state = new URL(url).searchParams.get("state");
-  const res = await call(`/callback/google?code=test-code&state=${state}`, { jar });
+  const res = await call(`/callback/google?code=test-code&state=${state}`, { jar, ip });
   return { res, jar };
 }
 
@@ -549,7 +558,7 @@ describe("getAuthInstance isolate cache, BETTER_AUTH_URL, and trustedOrigins", (
     const first = await auth.handler(
       new Request(`${ORIGIN}/api/auth/sign-up/email`, {
         method: "POST",
-        headers: { "content-type": "application/json", origin: ORIGIN },
+        headers: { "content-type": "application/json", origin: ORIGIN, "cf-connecting-ip": testClientIp },
         body: JSON.stringify({
           email: "first-racer@example.test",
           password: "Password123!",
@@ -589,7 +598,7 @@ describe("getAuthInstance isolate cache, BETTER_AUTH_URL, and trustedOrigins", (
     const res = await racingAuth.handler(
       new Request(`${ORIGIN}/api/auth/sign-up/email`, {
         method: "POST",
-        headers: { "content-type": "application/json", origin: ORIGIN },
+        headers: { "content-type": "application/json", origin: ORIGIN, "cf-connecting-ip": testClientIp },
         body: JSON.stringify({
           email: "second-racer@example.test",
           password: "Password123!",
@@ -602,5 +611,39 @@ describe("getAuthInstance isolate cache, BETTER_AUTH_URL, and trustedOrigins", (
     expect(res.status).toBe(409);
     const body = await res.json();
     expect(body.code).toBe("USERNAME_IS_ALREADY_TAKEN");
+  }, PASSWORD_TEST_TIMEOUT_MS);
+
+  it("fails closed when BETTER_AUTH_SECRET is missing or shorter than 32 characters (ar-sec §1.3)", () => {
+    expect(() => getAuth({ ...authEnv, BETTER_AUTH_SECRET: undefined })).toThrow(/BETTER_AUTH_SECRET/);
+    expect(() => getAuth({ ...authEnv, BETTER_AUTH_SECRET: "" })).toThrow(/BETTER_AUTH_SECRET/);
+    expect(() => getAuth({ ...authEnv, BETTER_AUTH_SECRET: "short-secret-31-chars-012345678" })).toThrow(
+      /BETTER_AUTH_SECRET/,
+    );
+  });
+
+  it("enables better-auth rate limiting explicitly and enforces 429 on cf-connecting-ip (ar-sec §1.2)", async () => {
+    const rateLimitedAuth = getAuth(authEnv);
+    const ctx = await rateLimitedAuth.$context;
+    expect(ctx.rateLimit.enabled).toBe(true);
+
+    // /sign-in/email carries better-auth's built-in 3 req / 10s special rule.
+    // Sending 4 requests from the same cf-connecting-ip must trigger 429 even
+    // when NODE_ENV is undefined in workerd.
+    const statuses = [];
+    for (let i = 0; i < 4; i++) {
+      const res = await rateLimitedAuth.handler(
+        new Request(`${ORIGIN}/api/auth/sign-in/email`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            origin: ORIGIN,
+            "cf-connecting-ip": "203.0.113.42",
+          },
+          body: JSON.stringify({ email: "nobody@example.com", password: "wrong-password" }),
+        }),
+      );
+      statuses.push(res.status);
+    }
+    expect(statuses[3]).toBe(429);
   }, PASSWORD_TEST_TIMEOUT_MS);
 });

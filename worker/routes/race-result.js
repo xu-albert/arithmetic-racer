@@ -15,6 +15,7 @@ import { readUserId } from "../session.js";
 import { insertRaceResult, MAX_DEVICE_ID_LENGTH } from "../race-result-store.js";
 import { allowRequest } from "../rate-limit.js";
 import { logError, KINDS } from "../logger.js";
+import { canBindDevice, formatDeviceBindSetCookie, issueDeviceBindCookieValue } from "../device-proof.js";
 
 // Matches the `period` on both limiters in wrangler.jsonc. The binding only
 // permits 10 or 60, so this is a fixed window, not a rolling one.
@@ -159,6 +160,17 @@ export async function handleRaceResult(request, env) {
   // of leaking raw D1 details from readUserId.
   const userId = await readUserId(request, env).catch(() => null);
 
+  // Check before insert so a browser recording its very first solo race can
+  // receive its HttpOnly binding cookie, while an attacker posting under a
+  // device_id that already has rows cannot adopt it. Fail closed on DB error
+  // so insertRaceResult's own error handler owns the 500 response.
+  let bindCheck = { allowed: false, existing: null };
+  try {
+    bindCheck = await canBindDevice(env, request, body.device_id);
+  } catch {
+    // Non-fatal; insert below handles D1 failures.
+  }
+
   let id;
   try {
     ({ id } = await insertRaceResult(env, {
@@ -184,7 +196,17 @@ export async function handleRaceResult(request, env) {
     );
   }
 
+  const headers = new Headers();
+  if (bindCheck.allowed && !bindCheck.existing) {
+    try {
+      const { value } = await issueDeviceBindCookieValue(env, body.device_id);
+      headers.set("set-cookie", formatDeviceBindSetCookie(value, request));
+    } catch {
+      // Missing secret in stripped dev envs must not fail result persistence.
+    }
+  }
+
   // `claimed` is always false here: this handler never runs the claim. The
   // field stays because the frozen contract (worker/api-contracts.js) has it.
-  return Response.json({ id, claimed: false });
+  return Response.json({ id, claimed: false }, { headers });
 }

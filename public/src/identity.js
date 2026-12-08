@@ -1,6 +1,11 @@
-// racerId is a secret, not a public handle: the room DO accepts it in `hello`
-// as proof that this browser owns its seat (see server/room.js handleHello),
-// so it must never be rendered, logged, or sent anywhere but that message.
+// racerId and deviceId are secrets, not public handles:
+// - racerId: the room DO accepts it in `hello` as proof that this browser owns
+//   its seat (see server/room.js handleHello), so it must never be rendered,
+//   logged, or sent anywhere but that message.
+// - deviceId: identifies this browser's anonymous races and is paired with a
+//   server-minted HttpOnly cookie (`ar_device_bind`) + short-lived `claimProof`
+//   (worker/device-proof.js) to read `/api/stats/by-device/:id` or claim
+//   anonymous history on signup; never log or expose it.
 //
 // Every localStorage identity the app carries lives here — racerId (room
 // credential), racerHandle (room-issued guest handle), deviceId (anonymous

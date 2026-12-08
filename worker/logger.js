@@ -56,19 +56,42 @@ function serializeErr(err) {
   }
 }
 
+const SENSITIVE_CONTEXT_KEY = /^(device_?id|racer_?id|claim_?proof)$/i;
+
+/**
+ * Redact credential/secret fields (device_id, racerId, claimProof) before any
+ * log line is serialized to Workers Observability (head_sampling_rate: 1).
+ * Preserves circularity so the outer JSON.stringify catch still handles it
+ * without throwing.
+ */
+function redactContext(value, seen = new WeakSet()) {
+  if (value === null || typeof value !== "object") return value;
+  if (seen.has(value)) return value;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.map((item) => redactContext(item, seen));
+  }
+  const out = {};
+  for (const [k, v] of Object.entries(value)) {
+    out[k] = SENSITIVE_CONTEXT_KEY.test(k) ? "[REDACTED]" : redactContext(v, seen);
+  }
+  return out;
+}
+
 function emit(level, kind, err, context) {
   const sink = level === "warn" ? console.warn : console.error;
-  const payload = { level, kind, err: serializeErr(err), context: context ?? {} };
+  const serializedErr = serializeErr(err);
   let line;
   try {
-    line = JSON.stringify(payload);
+    const safeContext = context === undefined || context === null ? {} : redactContext(context);
+    line = JSON.stringify({ level, kind, err: serializedErr, context: safeContext });
   } catch {
     // Circular or otherwise unserializable context. Drop the context rather
     // than the whole log line — kind and err are the parts worth keeping.
     line = JSON.stringify({
       level,
       kind,
-      err: payload.err,
+      err: serializedErr,
       context: {},
       context_error: "unserializable",
     });

@@ -11,6 +11,7 @@ import { db, withColumnFallback, isUniqueConstraintError } from "../db.js";
 import { validateUsernameSync } from "../username-validator.js";
 import { readUserId } from "../session.js";
 import { runClaim } from "../auth.js";
+import { verifyDeviceBindCookie, verifyDeviceClaimProof } from "../device-proof.js";
 import { logError, KINDS } from "../logger.js";
 
 const DIFFICULTIES = ["easy", "medium", "hard"];
@@ -315,10 +316,11 @@ export async function handlePostUsername(request, env) {
     return Response.json({ error: "invalid_format" }, { status: 400 });
   }
   const username = body && typeof body === "object" ? body.username : undefined;
-  // deviceId is optional; only sent on first-username-set after OAuth
-  // signup. Used to attribute recent anon races to this user (the email/password
-  // signup path runs the claim from auth.js's databaseHooks instead).
+  // deviceId + claimProof are optional; only sent on first-username-set after
+  // OAuth signup. Both the short-lived proof and the browser's HttpOnly
+  // binding cookie must verify before attributing recent anon races.
   const deviceId = body && typeof body === "object" ? body.deviceId : undefined;
+  const claimProof = body && typeof body === "object" ? body.claimProof : undefined;
 
   const result = validateUsernameSync(username);
   if (!result.valid) {
@@ -358,9 +360,12 @@ export async function handlePostUsername(request, env) {
     throw err;
   }
 
-  if (wasUnset && deviceId) {
+  if (wasUnset && deviceId && claimProof) {
     try {
-      await runClaim(env, userId, deviceId, { source: "first_username_set" });
+      const verified = await verifyDeviceClaimProof(request, env, { deviceId, claimProof });
+      if (verified) {
+        await runClaim(env, userId, deviceId, { source: "first_username_set" });
+      }
     } catch (err) {
       // Don't fail the rename on a claim hiccup; the user has their name set.
       logError(KINDS.CLAIM_FAILED, err, { trigger: "first_username_set", userId });
@@ -374,7 +379,14 @@ export async function handleByDevice(request, env) {
   const url = new URL(request.url);
   const deviceId = decodeURIComponent(url.pathname.split("/").pop() ?? "");
   if (!deviceId) {
-    return Response.json({ total_races: 0, best_time_ms: null, best_difficulty: null });
+    return new Response("unauthorized", { status: 401 });
+  }
+
+  // Require the HttpOnly browser-binding cookie for this device_id so knowing
+  // a raw device_id cannot be used as an unauthenticated read oracle.
+  const bound = await verifyDeviceBindCookie(request, env, deviceId);
+  if (!bound) {
+    return new Response("unauthorized", { status: 401 });
   }
 
   // Only count anon rows (user_id IS NULL). After a claim, the rows it moved
@@ -395,9 +407,12 @@ export async function handleByDevice(request, env) {
     .bind(deviceId, deviceId)
     .first();
 
-  return Response.json({
-    total_races: Number(row?.total_races ?? 0),
-    best_time_ms: row?.best_time_ms == null ? null : Number(row.best_time_ms),
-    best_difficulty: row?.best_difficulty ?? null,
-  });
+  return Response.json(
+    {
+      total_races: Number(row?.total_races ?? 0),
+      best_time_ms: row?.best_time_ms == null ? null : Number(row.best_time_ms),
+      best_difficulty: row?.best_difficulty ?? null,
+    },
+    { headers: { "cache-control": "private, no-store" } },
+  );
 }

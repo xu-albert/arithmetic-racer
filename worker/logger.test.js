@@ -95,4 +95,29 @@ describe("logWarn", () => {
     expect(payload.level).toBe("warn");
     expect(payload.kind).toBe("matchmaking_kv");
   });
+
+  it("redacts device_id, deviceId, racerId, and claimProof in context including nested objects", () => {
+    logWarn("claim_failed", new Error("nope"), {
+      device_id: "secret-dev-1",
+      deviceId: "secret-dev-2",
+      racerId: "secret-racer-3",
+      claimProof: "v1.secret.sig",
+      nested: { device_id: "secret-nested", roomId: "r-1" },
+      playerId: "p-1",
+    });
+    const raw = warnSpy.mock.calls[0][0];
+    expect(raw).not.toContain("secret-dev-1");
+    expect(raw).not.toContain("secret-dev-2");
+    expect(raw).not.toContain("secret-racer-3");
+    expect(raw).not.toContain("v1.secret.sig");
+    expect(raw).not.toContain("secret-nested");
+    expect(JSON.parse(raw).context).toEqual({
+      device_id: "[REDACTED]",
+      deviceId: "[REDACTED]",
+      racerId: "[REDACTED]",
+      claimProof: "[REDACTED]",
+      nested: { device_id: "[REDACTED]", roomId: "r-1" },
+      playerId: "p-1",
+    });
+  });
 });

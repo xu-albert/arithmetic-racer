@@ -37,6 +37,25 @@ pushes `publicState`), so every new broadcast must go through `publicPlayer()`.
 `server/room-identity.test.js` and the hygiene tests in `server/public-room.test.js` fail
 if a secret reaches the wire.
 
+## `device_id` is a secret, paired with a server-minted browser proof
+
+`device_id` sits in `localStorage` for anonymous race attribution, so possession of the raw
+UUID alone is not treated as authority to read stats or claim history:
+
+- **Browser binding + short-lived claim proof** (`worker/device-proof.js`,
+  `POST /api/device-proof`): the server mints a 7-day `HttpOnly; SameSite=Lax` signed cookie
+  (`ar_device_bind`) binding `device_id` to an opaque `bindId` (only when the browser already
+  holds that cookie or `device_id` has zero rows in `race_results` yet — also set on a fresh
+  device's first `POST /api/race-result` or `POST /api/matchmake/join`). Before claiming on
+  email signup (`worker/auth.js`) or OAuth first-username-set (`worker/routes/me.js`), the
+  client fetches a 10-minute `claimProof` bound to `(deviceId, bindId)`, and both claim paths
+  require both the short-lived `claimProof` and the matching `ar_device_bind` cookie.
+- **`GET /api/stats/by-device/:id`** requires a valid `ar_device_bind` cookie for that
+  `device_id` (401 otherwise) and responds with `Cache-Control: private, no-store`.
+- **Log redaction**: `worker/logger.js` structurally redacts `device_id`, `deviceId`,
+  `racerId`, `racer_id`, `claimProof`, and `claim_proof` in structured log contexts so none
+  reach Workers Observability (`head_sampling_rate: 1`).
+
 ## Room lifecycle: private rooms wind down, public ones do not
 
 Every timer a room owns shares one DO alarm slot, coalesced by
