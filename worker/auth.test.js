@@ -544,4 +544,63 @@ describe("getAuthInstance isolate cache, BETTER_AUTH_URL, and trustedOrigins", (
       warn.mockRestore();
     }
   });
+
+  it("maps a racing UNIQUE constraint violation on user.username during email signup to 409 CONFLICT", async () => {
+    const first = await auth.handler(
+      new Request(`${ORIGIN}/api/auth/sign-up/email`, {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: ORIGIN },
+        body: JSON.stringify({
+          email: "first-racer@example.test",
+          password: "Password123!",
+          name: "RacedSignup",
+          username: "RacedSignup",
+        }),
+      })
+    );
+    expect(first.status).toBe(200);
+
+    // Simulate a concurrent signup whose pre-check SELECT in user.create.before
+    // ran before the winning insert committed, so the INSERT hits SQLite's real
+    // UNIQUE constraint on user.username.
+    let skippedPreCheck = false;
+    const racingEnv = {
+      ...authEnv,
+      DB: {
+        batch: (...args) => env.DB.batch(...args),
+        exec: (...args) => env.DB.exec(...args),
+        prepare(sql) {
+          const stmt = env.DB.prepare(sql);
+          if (!skippedPreCheck && /SELECT id FROM "user" WHERE LOWER\(username\)/i.test(sql)) {
+            skippedPreCheck = true;
+            return {
+              bind(...args) {
+                stmt.bind(...args);
+                return { first: async () => null };
+              },
+            };
+          }
+          return stmt;
+        },
+      },
+    };
+
+    const racingAuth = getAuth(racingEnv);
+    const res = await racingAuth.handler(
+      new Request(`${ORIGIN}/api/auth/sign-up/email`, {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: ORIGIN },
+        body: JSON.stringify({
+          email: "second-racer@example.test",
+          password: "Password123!",
+          name: "RacedSignup",
+          username: "RacedSignup",
+        }),
+      })
+    );
+
+    expect(res.status).toBe(409);
+    const body = await res.json();
+    expect(body.code).toBe("USERNAME_IS_ALREADY_TAKEN");
+  }, PASSWORD_TEST_TIMEOUT_MS);
 });

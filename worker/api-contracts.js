@@ -23,7 +23,7 @@
  * @property {Difficulty} difficulty
  * @property {boolean} finished
  * @property {number|null} finish_time_ms NULL if user quit
- * @property {number} problems_total      default 20
+ * @property {number} problems_total      default 10
  * @property {number} problems_correct
  * @property {number} problems_attempted
  * @property {number} avg_time_per_problem_ms

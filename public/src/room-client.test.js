@@ -27,6 +27,7 @@ class FakePartySocket {
   close() { this.closes++; }
   reconnect() { this.reconnects++; }
   opened() { for (const fn of this.listeners.open ?? []) fn(); }
+  closed() { for (const fn of this.listeners.close ?? []) fn(); }
   push(obj) { for (const fn of this.listeners.message ?? []) fn({ data: JSON.stringify(obj) }); }
 }
 
@@ -93,6 +94,53 @@ describe('the room socket and the back/forward cache', () => {
     fire('pageshow', true);
     assert.equal(ws.closes, 1);
     assert.equal(ws.reconnects, 0);
+  });
+});
+
+describe('unexpected socket close notifications', () => {
+  beforeEach(() => {
+    sockets.length = 0;
+    installBrowser();
+  });
+
+  test('onClose fires on unexpected socket drop and stops firing after unsubscribe', () => {
+    const { client, ws } = openClient();
+    let drops = 0;
+    const off = client.onClose(() => { drops++; });
+
+    ws.closed();
+    assert.equal(drops, 1);
+
+    off();
+    ws.closed();
+    assert.equal(drops, 1);
+  });
+
+  test('onClose stays silent for deliberate close, bfcache pagehide, and protocol mismatch', async () => {
+    const { PROTOCOL_VERSION, PROTOCOL_MISMATCH_CODE } = await import('./protocol.js');
+    let drops = 0;
+
+    const a = openClient();
+    a.client.onClose(() => { drops++; });
+    a.client.close();
+    a.ws.closed();
+
+    const b = openClient();
+    b.client.onClose(() => { drops++; });
+    b.fire('pagehide', true);
+    b.ws.closed();
+
+    const c = openClient();
+    c.client.onClose(() => { drops++; });
+    c.ws.push({
+      type: 'error',
+      code: PROTOCOL_MISMATCH_CODE,
+      protocolVersion: PROTOCOL_VERSION + 1,
+      minProtocolVersion: PROTOCOL_VERSION + 1,
+    });
+    c.ws.closed();
+
+    assert.equal(drops, 0);
   });
 });
 
@@ -188,5 +236,52 @@ describe('protocol version handshake and mismatch stop-reconnect', () => {
     assert.equal(ws.sent.length, 0, 'does not send hello on a mismatched socket');
     client.reconnect();
     assert.equal(ws.reconnects, 0);
+  });
+});
+
+describe('unexpected socket close notifications', () => {
+  beforeEach(() => {
+    sockets.length = 0;
+    installBrowser();
+  });
+
+  test('onClose fires on unexpected socket drop and stops firing after unsubscribe', () => {
+    const { client, ws } = openClient();
+    let drops = 0;
+    const off = client.onClose(() => { drops++; });
+
+    ws.closed();
+    assert.equal(drops, 1);
+
+    off();
+    ws.closed();
+    assert.equal(drops, 1);
+  });
+
+  test('onClose stays silent for deliberate close, bfcache pagehide, and protocol mismatch', async () => {
+    const { PROTOCOL_VERSION, PROTOCOL_MISMATCH_CODE } = await import('./protocol.js');
+    let drops = 0;
+
+    const a = openClient();
+    a.client.onClose(() => { drops++; });
+    a.client.close();
+    a.ws.closed();
+
+    const b = openClient();
+    b.client.onClose(() => { drops++; });
+    b.fire('pagehide', true);
+    b.ws.closed();
+
+    const c = openClient();
+    c.client.onClose(() => { drops++; });
+    c.ws.push({
+      type: 'error',
+      code: PROTOCOL_MISMATCH_CODE,
+      protocolVersion: PROTOCOL_VERSION + 1,
+      minProtocolVersion: PROTOCOL_VERSION + 1,
+    });
+    c.ws.closed();
+
+    assert.equal(drops, 0);
   });
 });

@@ -16,7 +16,7 @@ import { validateUsernameSync } from "./username-validator-client.js";
 // leaderboard, so they live in one module rather than two copies. The escaper
 // is there for the same reason, and matters more: both screens interpolate a
 // username off the wire into innerHTML.
-import { fmtPpm, fmtPoints, fmtRelative, escapeHtml } from "./race-format.js";
+import { fmtPpm, fmtPoints, fmtRelative, escapeHtml, titleCase, createSelectionTicket } from "./race-format.js";
 // Skill/experience bands are named readings of avg_ppm and the race count
 // already on this screen — nothing new is fetched or stored for them.
 import { skillBand, expBand, skillProgressText, expProgressText } from "./levels.js";
@@ -130,12 +130,6 @@ function computeFinishRate(aggregates) {
 function findAgg(aggregates, difficulty) {
   if (!Array.isArray(aggregates)) return null;
   return aggregates.find((a) => a?.difficulty === difficulty) ?? null;
-}
-
-/** "easy" → "Easy". */
-function titleCase(s) {
-  if (!s) return "";
-  return s[0].toUpperCase() + s.slice(1);
 }
 
 /** The three tiers, in the order every other picker on the site lists them. */
@@ -489,7 +483,7 @@ export function mountProfile(host) {
   const history = { difficulty: null, rows: [], nextCursor: null };
   // Counts selections, not responses: a slower page must not land under a
   // filter pressed after it was requested.
-  let historyTicket = 0;
+  const historySelection = createSelectionTicket();
   const historyTbody = $("#profile-races-tbody");
   const historyEmpty = $("#profile-empty");
   const historyStatus = $("#profile-history-status");
@@ -514,7 +508,7 @@ export function mountProfile(host) {
 
   /** Show /api/me's `recent` as the unfiltered first page. */
   function showRecent(recent) {
-    ++historyTicket; // drop any filtered page still in flight
+    historySelection.invalidate(); // drop any filtered page still in flight
     history.difficulty = null;
     history.rows = recent;
     history.nextCursor = olderRacesCursor(recent);
@@ -526,7 +520,7 @@ export function mountProfile(host) {
    * filter; otherwise the next older page is appended below what is shown.
    */
   async function loadHistory({ reset }) {
-    const ticket = ++historyTicket;
+    const ticket = historySelection.next();
     if (reset) {
       // Blank the table before the request rather than leave one tier's rows
       // under another tier's pressed button; the empty line waits for the
@@ -545,13 +539,13 @@ export function mountProfile(host) {
         difficulty: history.difficulty,
         before: reset ? null : history.nextCursor,
       });
-      if (ticket !== historyTicket) return;
+      if (!historySelection.isCurrent(ticket)) return;
       const races = Array.isArray(page?.races) ? page.races : [];
       history.rows = reset ? races : history.rows.concat(races);
       history.nextCursor = page?.next_cursor ?? null;
       paintHistory();
     } catch (err) {
-      if (ticket !== historyTicket) return;
+      if (!historySelection.isCurrent(ticket)) return;
       // Best-effort, like every other read on this screen: what is already
       // on the table stays, and the racer is told this page is missing.
       console.error("profile: race history failed", err);

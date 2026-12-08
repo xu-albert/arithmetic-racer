@@ -402,15 +402,49 @@ export function getAuth(env) {
     },
 
     hooks: {
-      // better-auth reports the refusals above generically on its error
-      // redirect (a link refusal as `error=unable_to_link_account`). Name the
-      // real reason instead, so the client can tell the user what to do.
+      // better-auth reports OAuth link/signup refusals generically on its error
+      // redirect (`error=account_not_linked` from 1.7's requireLocalEmailVerified
+      // check, or `unable_to_link_account` from our create hooks). Name the real
+      // reason instead so the client can tell the user what to do.
+      //
+      // On /sign-up/email, two concurrent signups with the same username can
+      // both pass the SELECT pre-check in user.create.before before the second
+      // INSERT hits SQLite's UNIQUE constraint. better-auth swallows the D1
+      // error and turns it into 422 FAILED_TO_CREATE_USER; check whether the
+      // requested username now exists and map that race to 409 CONFLICT so the
+      // signup form can show "That display name is already taken." inline.
       after: createAuthMiddleware(async (ctx) => {
-        const code = refusals.get(ctx.request);
-        if (!code) return;
+        if (ctx.path === "/sign-up/email") {
+          const returned = ctx.context.returned;
+          const incoming = ctx.body?.username;
+          const returnedCode = returned?.body?.code ?? returned?.code;
+          if (
+            returnedCode === "FAILED_TO_CREATE_USER" &&
+            typeof incoming === "string" &&
+            incoming.length > 0
+          ) {
+            const collision = await env.DB
+              .prepare(`SELECT id FROM "user" WHERE LOWER(username) = LOWER(?)`)
+              .bind(incoming)
+              .first();
+            if (collision) {
+              // Return a Response directly: better-auth's dispatch keeps the
+              // original 422 status when an after-hook throws a new APIError,
+              // whereas a Response preserves 409 CONFLICT verbatim.
+              return Response.json(
+                { message: "username_taken", code: "USERNAME_IS_ALREADY_TAKEN" },
+                { status: 409 },
+              );
+            }
+          }
+        }
         const location = ctx.context.responseHeaders?.get("location");
         if (!location) return;
         const url = new URL(location, ctx.context.baseURL);
+        const code =
+          refusals.get(ctx.request) ??
+          (url.searchParams.get("error") === "account_not_linked" ? LINK_REFUSED : null);
+        if (!code) return;
         url.searchParams.set("error", code);
         throw ctx.redirect(url.href);
       }),

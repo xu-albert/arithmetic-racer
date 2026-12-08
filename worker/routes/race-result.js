@@ -154,7 +154,10 @@ export async function handleRaceResult(request, env) {
     return rateLimited();
   }
 
-  const userId = await readUserId(request, env);
+  // Fall back to null if session lookup fails (e.g. during a D1 outage) so the
+  // insert try/catch below logs the DB error and returns an opaque 500 instead
+  // of leaking raw D1 details from readUserId.
+  const userId = await readUserId(request, env).catch(() => null);
 
   let id;
   try {

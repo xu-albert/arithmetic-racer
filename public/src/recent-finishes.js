@@ -19,7 +19,7 @@
 // hidden. A background tab polling a database forever is the failure mode this
 // avoids.
 
-import { fmtPoints } from "./race-format.js";
+import { fmtPpm, fmtPoints } from "./race-format.js";
 
 export const POLL_INTERVAL_MS = 20_000;
 export const TICK_INTERVAL_MS = 5_000;
@@ -44,12 +44,12 @@ export function formatAgo(ageMs) {
 }
 
 /**
- * PPM for display. One decimal: the difference between 41.2 and 41.7 is real,
- * and the difference between 41.23 and 41.27 is noise.
+ * PPM for display, or null when absent/non-finite. Delegates numeric formatting
+ * to `fmtPpm` in race-format.js so the strip, board, and profile never diverge.
  */
 export function formatPpm(ppm) {
   if (typeof ppm !== "number" || !Number.isFinite(ppm)) return null;
-  return ppm.toFixed(1);
+  return fmtPpm(ppm);
 }
 
 /**

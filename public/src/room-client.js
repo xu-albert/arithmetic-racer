@@ -33,6 +33,10 @@ export function createRoomClient({
   // reconnecting runner holds (remote-runner.js) rides on this: hello-first is
   // what lets the room resolve the seat before the batch arrives.
   const openListeners = new Set();
+  // Fired on unexpected socket drops (not deliberate closes, protocol
+  // mismatches, or bfcache pagehide) so the lobby can mark itself reconnecting
+  // instead of leaving stale controls active.
+  const closeListeners = new Set();
   // The server's ephemeral, per-room id for this player, learned from
   // hello-ack. Every `playerId` the server puts on the wire is one of these —
   // the racerId we send in `hello` is a secret and never comes back out.
@@ -73,6 +77,11 @@ export function createRoomClient({
     };
     ws.send(JSON.stringify(helloMsg));
     for (const l of openListeners) l();
+  });
+
+  ws.addEventListener('close', () => {
+    if (closedByCaller || protocolMismatched || frozen) return;
+    for (const l of closeListeners) l();
   });
 
   ws.addEventListener('message', (e) => {
@@ -126,6 +135,10 @@ export function createRoomClient({
     onOpen(handler) {
       openListeners.add(handler);
       return () => openListeners.delete(handler);
+    },
+    onClose(handler) {
+      closeListeners.add(handler);
+      return () => closeListeners.delete(handler);
     },
     send(msg) {
       if (protocolMismatched) return;

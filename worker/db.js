@@ -10,6 +10,17 @@ export function db(env) {
 // no column named x". D1 wraps both, prefixed and sometimes nested under
 // `cause`, so match on the phrasing and walk the chain.
 const MISSING_COLUMN_RE = /no such column|has no column named/i;
+const UNIQUE_CONSTRAINT_RE = /unique constraint failed/i;
+
+function matchesErrorChain(err, predicate) {
+  let e = err;
+  for (let depth = 0; e != null && depth < 4; depth++) {
+    const message = typeof e === "string" ? e : e.message;
+    if (typeof message === "string" && predicate(message)) return true;
+    e = e.cause;
+  }
+  return false;
+}
 
 /**
  * True when a statement failed *only* because a column it names does not exist.
@@ -21,13 +32,21 @@ const MISSING_COLUMN_RE = /no such column|has no column named/i;
  * to propagate, so a real database error still surfaces as one.
  */
 export function isMissingColumnError(err) {
-  let e = err;
-  for (let depth = 0; e != null && depth < 4; depth++) {
-    const message = typeof e === "string" ? e : e.message;
-    if (typeof message === "string" && MISSING_COLUMN_RE.test(message)) return true;
-    e = e.cause;
-  }
-  return false;
+  return matchesErrorChain(err, (message) => MISSING_COLUMN_RE.test(message));
+}
+
+/**
+ * True when a statement failed because a SQLite UNIQUE constraint fired.
+ * Pass `target` (e.g. `"user.username"`) to narrow the match to one column so
+ * an unrelated constraint failure still propagates as a real error.
+ */
+export function isUniqueConstraintError(err, target) {
+  const needle = typeof target === "string" && target.length > 0 ? target.toLowerCase() : null;
+  return matchesErrorChain(
+    err,
+    (message) =>
+      UNIQUE_CONSTRAINT_RE.test(message) && (!needle || message.toLowerCase().includes(needle))
+  );
 }
 
 /**
