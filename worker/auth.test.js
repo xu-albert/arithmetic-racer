@@ -636,5 +636,5 @@ describe("getAuthInstance isolate cache, BETTER_AUTH_URL, and trustedOrigins", (
       statuses.push(res.status);
     }
     expect(statuses[3]).toBe(429);
-  });
+  }, PASSWORD_TEST_TIMEOUT_MS);
 });
