@@ -20,6 +20,9 @@ export function buildRaceResultPayload(player, state) {
   const correct = player.score;
   const accuracy = attempts > 0 ? (correct / attempts) * 100 : 0;
   const avgPerProblem = (finished && correct > 0) ? Math.round(finishTime / correct) : 0;
+  const problemTimings = Array.isArray(player.problemTimings) && player.problemTimings.length > 0
+    ? [...player.problemTimings]
+    : null;
   return {
     user_id: player.userId ?? null,
     device_id: player.deviceId,
@@ -33,5 +36,6 @@ export function buildRaceResultPayload(player, state) {
     accuracy_pct: accuracy,
     longest_streak: player.longestStreak ?? 0,
     room_id: state.id,
+    problem_timings: problemTimings,
   };
 }

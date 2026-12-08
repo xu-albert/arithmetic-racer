@@ -45,7 +45,24 @@ test('a finished solo race reports its time, counts and streak', () => {
     avg_time_per_problem_ms: 500,
     accuracy_pct: 75,
     longest_streak: 3,
+    problem_timings: [1500, 1500, 1500],
   });
+});
+
+test('captures cumulative per-answer timings in ms and ignores wrong attempts', () => {
+  const runner = soloAtFinish((r) => {
+    mock.timers.tick(400);
+    r.submitAnswer(String(r.sequence[0].answer));
+    mock.timers.tick(300);
+    r.submitAnswer('-99999');
+    mock.timers.tick(600);
+    r.submitAnswer(String(r.sequence[1].answer));
+    mock.timers.tick(700);
+    r.submitAnswer(String(r.sequence[2].answer));
+  });
+  const payload = soloResultPayload({ runner, difficulty: 'easy', deviceId: DEVICE });
+  assert.deepEqual(payload.problem_timings, [400, 1300, 2000]);
+  assert.equal(payload.finish_time_ms, 2000);
 });
 
 test('a quit reports nothing, however far the player got', () => {

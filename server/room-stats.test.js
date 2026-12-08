@@ -105,3 +105,16 @@ test('the pinned race, not live config, decides tier and length', () => {
   assert.equal(out.finished, true);
   assert.equal(out.finish_time_ms, 20000);
 });
+
+test('problem_timings copies player.problemTimings and returns null when empty or absent', () => {
+  const timings = [1200, 2700, 4100];
+  const p = makePlayer({ score: 3, attempts: 4, dnf: true, problemTimings: timings });
+  const out = buildRaceResultPayload(p, makeState());
+  assert.deepEqual(out.problem_timings, [1200, 2700, 4100]);
+  // Mutating the seat later (e.g. rematch reset) must not mutate the built payload.
+  timings.length = 0;
+  assert.deepEqual(out.problem_timings, [1200, 2700, 4100]);
+
+  assert.equal(buildRaceResultPayload(makePlayer({ problemTimings: [] }), makeState()).problem_timings, null);
+  assert.equal(buildRaceResultPayload(makePlayer(), makeState()).problem_timings, null);
+});

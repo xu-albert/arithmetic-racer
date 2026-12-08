@@ -18,6 +18,9 @@ export function soloResultPayload({ runner, difficulty, deviceId }) {
   const avgPerProblem = finishTime != null && correct > 0
     ? Math.round(finishTime / correct)
     : 0;
+  const problemTimings = Array.isArray(player.problemTimings) && player.problemTimings.length > 0
+    ? [...player.problemTimings]
+    : null;
   return {
     device_id: deviceId,
     difficulty,
@@ -29,5 +32,6 @@ export function soloResultPayload({ runner, difficulty, deviceId }) {
     avg_time_per_problem_ms: avgPerProblem,
     accuracy_pct: accuracy,
     longest_streak: player.longestStreak || 0,
+    ...(problemTimings ? { problem_timings: problemTimings } : {}),
   };
 }

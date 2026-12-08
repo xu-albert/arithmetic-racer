@@ -44,6 +44,19 @@ const DIFFICULTIES = new Set(["easy", "medium", "hard"]);
 // catching a fabricated value, which is off by tens of points, not tenths.
 const ACCURACY_TOLERANCE_PCT = 1;
 
+function isValidProblemTimings(b) {
+  if (b.problem_timings === undefined || b.problem_timings === null) return true;
+  if (!Array.isArray(b.problem_timings)) return false;
+  if (b.problem_timings.length !== b.problems_correct) return false;
+  let prev = 0;
+  for (const t of b.problem_timings) {
+    if (!Number.isInteger(t) || t < prev || t > MAX_RESULT_TIME_MS) return false;
+    prev = t;
+  }
+  if (b.finished && b.problem_timings.length > 0 && prev > b.finish_time_ms) return false;
+  return true;
+}
+
 /**
  * Cross-field checks. Every field can be individually in range while the
  * combination is impossible — `{problems_correct: 999, problems_total: 1}`
@@ -65,6 +78,8 @@ function isSelfConsistent(b) {
 
   // You cannot have a run of correct answers longer than your correct answers.
   if (b.longest_streak > b.problems_correct) return false;
+
+  if (!isValidProblemTimings(b)) return false;
 
   // Nothing attempted means nothing to be accurate about.
   const expected =
@@ -156,6 +171,7 @@ export async function handleRaceResult(request, env) {
       accuracy_pct: body.accuracy_pct,
       longest_streak: body.longest_streak,
       room_id: null,
+      problem_timings: body.problem_timings ?? null,
     }));
   } catch (err) {
     logError(KINDS.RACE_RESULT_DB, err, { path: "solo", phase: "insert" });

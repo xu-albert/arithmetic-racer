@@ -40,6 +40,7 @@ for (const name of ['PublicRaceRoom', 'RaceRoom']) {
       expect(stored.players[0]).toMatchObject({
         score: 2, attempts: 3, currentStreak: 0, longestStreak: 2,
       });
+      expect(stored.players[0].problemTimings ?? []).toHaveLength(0);
       expect(put).toHaveBeenCalledTimes(1);
     });
   });
@@ -54,6 +55,9 @@ for (const name of ['PublicRaceRoom', 'RaceRoom']) {
       expect(stored.players[0]).toMatchObject({
         score: 3, attempts: 3, currentStreak: 3, longestStreak: 3,
       });
+      expect(stored.players[0].problemTimings).toHaveLength(1);
+      expect(Number.isInteger(stored.players[0].problemTimings[0])).toBe(true);
+      expect(stored.players[0].problemTimings[0]).toBeGreaterThanOrEqual(0);
     });
   });
 }

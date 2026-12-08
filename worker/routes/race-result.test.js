@@ -80,6 +80,32 @@ describe("POST /api/race-result — happy path", () => {
     expect(row.points).toBeCloseTo(25 / 3, 6);
   });
 
+  it("persists optional problem_timings when valid and stores NULL when omitted", async () => {
+    const timings = [900, 2100, 3600];
+    const withTimings = await handleRaceResult(
+      makeRequest(makeBody({
+        problems_total: 3, problems_correct: 3, problems_attempted: 3,
+        finish_time_ms: 3600, avg_time_per_problem_ms: 1200,
+        accuracy_pct: 100, longest_streak: 3,
+        problem_timings: timings,
+      })),
+      env
+    );
+    expect(withTimings.status).toBe(200);
+    const { id: idWith } = await withTimings.json();
+
+    const withoutTimings = await handleRaceResult(makeRequest(makeBody()), env);
+    expect(withoutTimings.status).toBe(200);
+    const { id: idWithout } = await withoutTimings.json();
+
+    const { results } = await env.DB.prepare(
+      "SELECT id, problem_timings FROM race_results WHERE id IN (?,?)"
+    ).bind(idWith, idWithout).all();
+    const byId = new Map(results.map((r) => [r.id, r.problem_timings]));
+    expect(JSON.parse(byId.get(idWith))).toEqual(timings);
+    expect(byId.get(idWithout)).toBeNull();
+  });
+
 });
 
 // Current clients no longer report a quit solo race at all; these are the
@@ -445,6 +471,32 @@ describe("POST /api/race-result — bounded solo contract", () => {
     ["unbounded time", { finish_time_ms: 86400001, avg_time_per_problem_ms: 4320000 }],
     ["contradictory average", { avg_time_per_problem_ms: 100 }],
     ["quit with nonzero average", { finished: false, finish_time_ms: null, problems_correct: 0, accuracy_pct: 0, longest_streak: 0 }],
+    ["non-array problem_timings", { problem_timings: "1000,2000" }],
+    ["problem_timings length mismatch", {
+      problems_total: 3, problems_correct: 3, problems_attempted: 3,
+      finish_time_ms: 3000, avg_time_per_problem_ms: 1000, longest_streak: 3,
+      problem_timings: [1000, 2000],
+    }],
+    ["negative problem timing", {
+      problems_total: 3, problems_correct: 3, problems_attempted: 3,
+      finish_time_ms: 3000, avg_time_per_problem_ms: 1000, longest_streak: 3,
+      problem_timings: [-1, 1000, 3000],
+    }],
+    ["non-integer problem timing", {
+      problems_total: 3, problems_correct: 3, problems_attempted: 3,
+      finish_time_ms: 3000, avg_time_per_problem_ms: 1000, longest_streak: 3,
+      problem_timings: [1000.5, 2000, 3000],
+    }],
+    ["decreasing problem_timings", {
+      problems_total: 3, problems_correct: 3, problems_attempted: 3,
+      finish_time_ms: 3000, avg_time_per_problem_ms: 1000, longest_streak: 3,
+      problem_timings: [2000, 1500, 3000],
+    }],
+    ["problem timing past finish_time_ms", {
+      problems_total: 3, problems_correct: 3, problems_attempted: 3,
+      finish_time_ms: 3000, avg_time_per_problem_ms: 1000, longest_streak: 3,
+      problem_timings: [1000, 2000, 3500],
+    }],
   ])("rejects %s without inserting", async (_name, overrides) => {
     const res = await handleRaceResult(makeRequest(makeBody(overrides)), env);
     expect(res.status).toBe(400);
