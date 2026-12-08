@@ -274,6 +274,7 @@ export function resetForRace(state) {
     p.resultHeld = false;
     p.catchUpBatchId = null;
     p.gradedWrongSeqs = [];
+    p.problemTimings = [];
   }
   state.problemSequence = [];
   state.raceStartedAt = null;
@@ -316,7 +317,7 @@ export function publicPlayer(p) {
   // (see nextBroadcastId).
   const {
     attempts, longestStreak, currentStreak, deviceId, userId, racerId, connId, resultHeld, departed, catchUpBatchId,
-    gradedWrongSeqs,
+    gradedWrongSeqs, problemTimings,
     ...rest
   } = p;
   return { ...rest, isGuest: !userId };
@@ -949,6 +950,10 @@ export class RaceRoom extends Server {
       // half-open live wrong answers and reconnect catch-up strictly
       // idempotent. Server-only, stripped by publicPlayer.
       gradedWrongSeqs: [],
+      // Cumulative ms-from-raceStartedAt for each solved problem this race;
+      // persisted into race_results.problem_timings. Server-only, stripped by
+      // publicPlayer.
+      problemTimings: [],
       deviceId: isValidDeviceId(msg.deviceId) ? msg.deviceId : null,
       userId: currentConnState.userId ?? null,
     };
@@ -1055,6 +1060,14 @@ export class RaceRoom extends Server {
     if (seen.length > maxSeen) seen.splice(0, seen.length - maxSeen);
   }
 
+  recordProblemTiming(player, now = Date.now()) {
+    const timings = (player.problemTimings ??= []);
+    const prev = timings.length > 0 ? timings[timings.length - 1] : 0;
+    const elapsed = Math.max(prev, Math.round(now - this.state.raceStartedAt));
+    timings.push(elapsed);
+    return elapsed;
+  }
+
   async handleAnswer(connection, msg) {
     const player = this.playerFor(connection);
     if (!player) return;
@@ -1079,6 +1092,7 @@ export class RaceRoom extends Server {
     if (!problem) return;
 
     if (validateAnswer(problem, msg.value)) {
+      const elapsed = this.recordProblemTiming(player);
       player.score += 1;
       player.gradedWrongSeqs = [];
       player.attempts += 1;
@@ -1087,7 +1101,7 @@ export class RaceRoom extends Server {
         player.longestStreak = player.currentStreak;
       }
       if (player.score >= this.state.raceLength) {
-        player.finishMs = Date.now() - this.state.raceStartedAt;
+        player.finishMs = elapsed;
       }
       this.broadcast(JSON.stringify({
         type: 'advance', playerId: player.id, score: player.score, finishMs: player.finishMs,
@@ -1215,12 +1229,13 @@ export class RaceRoom extends Server {
       const problem = this.state.problemSequence[player.score];
       if (!problem) { skipped++; continue; }
       if (validateAnswer(problem, entry.value)) {
+        const elapsed = this.recordProblemTiming(player);
         player.score += 1;
         player.gradedWrongSeqs = [];
         player.currentStreak += 1;
         if (player.currentStreak > player.longestStreak) player.longestStreak = player.currentStreak;
         if (player.score >= this.state.raceLength) {
-          player.finishMs = Date.now() - this.state.raceStartedAt;
+          player.finishMs = elapsed;
           finishedNow = true;
         }
       } else {

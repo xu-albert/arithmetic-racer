@@ -29,6 +29,7 @@
  * @property {number} avg_time_per_problem_ms
  * @property {number} accuracy_pct        0..100
  * @property {number} longest_streak
+ * @property {number[]|null} [problem_timings] optional cumulative ms-from-start per solved problem
  */
 
 /**

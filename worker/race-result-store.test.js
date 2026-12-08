@@ -156,6 +156,54 @@ describe("insertRaceResult", () => {
     expect(a.id).not.toBe(b.id);
   });
 
+  it("stores problem_timings as JSON TEXT when present and NULL when absent or empty", async () => {
+    const withTimings = await insertRaceResult(env, basePayload({
+      problems_total: 3, problems_correct: 3, problems_attempted: 3,
+      finish_time_ms: 4500, avg_time_per_problem_ms: 1500,
+      problem_timings: [1200, 2900, 4500],
+    }));
+    const withEmpty = await insertRaceResult(env, basePayload({ problem_timings: [] }));
+    const withoutTimings = await insertRaceResult(env, basePayload());
+
+    const { results } = await env.DB.prepare(
+      "SELECT id, problem_timings FROM race_results WHERE id IN (?,?,?)"
+    ).bind(withTimings.id, withEmpty.id, withoutTimings.id).all();
+    const byId = new Map(results.map((r) => [r.id, r.problem_timings]));
+    expect(JSON.parse(byId.get(withTimings.id))).toEqual([1200, 2900, 4500]);
+    expect(byId.get(withEmpty.id)).toBeNull();
+    expect(byId.get(withoutTimings.id)).toBeNull();
+  });
+
+  it("falls back cleanly when the database is still missing the problem_timings column", async () => {
+    // Simulates a Worker deployed ahead of hand-applied migration 0011.
+    await env.DB.exec("ALTER TABLE race_results DROP COLUMN problem_timings");
+    try {
+      const solo = await insertRaceResult(env, basePayload({
+        problem_timings: [1000, 2000, 3000],
+      }));
+      expect(solo.id).toMatch(/^[0-9a-f-]{36}$/);
+
+      const roomAt = Date.UTC(2026, 8, 25, 12, 0, 0);
+      const room = await insertRaceResult(env, basePayload({
+        room_id: "pre-0011-room",
+        problem_timings: [1000, 2000, 3000],
+      }), undefined, roomAt);
+      expect(room.id).toMatch(/^[0-9a-f-]{36}$/);
+
+      // Dedupe on the fallback path still holds.
+      const dup = await insertRaceResult(env, basePayload({
+        room_id: "pre-0011-room",
+        problem_timings: [1000, 2000, 3000],
+      }), undefined, roomAt);
+      expect(dup.duplicate).toBe(true);
+
+      const count = await env.DB.prepare("SELECT COUNT(*) AS n FROM race_results").first("n");
+      expect(count).toBe(2);
+    } finally {
+      await env.DB.exec("ALTER TABLE race_results ADD COLUMN problem_timings TEXT");
+    }
+  });
+
   // Room-counted rows are written from the room's durable outbox, which
   // retries — and a retry can follow a write that secretly succeeded. A room
   // row carries its race's own time, and the (room, device, race time,

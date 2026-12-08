@@ -1,0 +1,15 @@
+-- Per-answer cumulative completion timings for replay, ghost, analysis, and
+-- anti-cheat history.
+--
+-- Stored as a JSON array of non-negative integer milliseconds elapsed since
+-- race start — one entry per solved problem, monotone non-decreasing, e.g.
+-- [1420, 3105, 4890]. Matches public/src/bot-timeline.js so replay and ghost
+-- consumers can drive the same timeline format; individual problem durations
+-- are t[i] - t[i - 1], and the final entry equals finish_time_ms for a
+-- finished race.
+--
+-- Nullable TEXT (SQLite has no native JSON type; json_*() operates on TEXT):
+-- NULL for rows written before this migration, older solo clients that omit
+-- the field, and unfinished room races with zero solved problems. No backfill
+-- is possible because per-answer timestamps were not previously recorded.
+ALTER TABLE race_results ADD COLUMN problem_timings TEXT;

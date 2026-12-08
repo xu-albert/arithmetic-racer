@@ -330,3 +330,42 @@ describe("0010 — history_claims", () => {
     db.close();
   });
 });
+
+describe("0011 — problem_timings column", () => {
+  test("adds a nullable problem_timings column to race_results", () => {
+    const db = migrate();
+    assert.ok(columnNames(db, "race_results").includes("problem_timings"));
+    db.prepare(
+      `INSERT INTO race_results
+         (id, device_id, difficulty, finished, finish_time_ms, problems_total,
+          problems_correct, problems_attempted, avg_time_per_problem_ms,
+          accuracy_pct, longest_streak, played_at)
+       VALUES ('r-1', 'dev-1', 'medium', 1, 15000, 10, 10, 10, 1500, 100, 10, 1700000000000)`
+    ).run();
+    const row = db.prepare(`SELECT problem_timings FROM race_results WHERE id = 'r-1'`).get();
+    assert.equal(row.problem_timings, null);
+    db.close();
+  });
+
+  test("stores a JSON timing array queryable with SQLite json_* functions", () => {
+    const db = migrate();
+    const timings = JSON.stringify([1200, 2650, 4100]);
+    db.prepare(
+      `INSERT INTO race_results
+         (id, device_id, difficulty, finished, finish_time_ms, problems_total,
+          problems_correct, problems_attempted, avg_time_per_problem_ms,
+          accuracy_pct, longest_streak, played_at, problem_timings)
+       VALUES ('r-2', 'dev-1', 'easy', 1, 4100, 3, 3, 3, 1367, 100, 3, 1700000000000, ?)`
+    ).run(timings);
+    const row = db.prepare(
+      `SELECT json_array_length(problem_timings) AS n,
+              json_extract(problem_timings, '$[0]') AS first_ms,
+              json_extract(problem_timings, '$[2]') AS last_ms
+         FROM race_results WHERE id = 'r-2'`
+    ).get();
+    assert.equal(row.n, 3);
+    assert.equal(row.first_ms, 1200);
+    assert.equal(row.last_ms, 4100);
+    db.close();
+  });
+});

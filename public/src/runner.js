@@ -39,6 +39,7 @@ export function createRunner({ difficulty, seed, player, bots = [], length = RAC
       attempts: 0,
       longestStreak: 0,
       currentStreak: 0,
+      problemTimings: [],
     },
     ...bots.map((b, i) => ({
       id: `bot-${i}`,
@@ -79,9 +80,16 @@ export function createRunner({ difficulty, seed, player, bots = [], length = RAC
     if (state !== 'racing') return;
     const r = racers.find((x) => x.id === laneId);
     if (!r || r.dropped || r.score >= length) return;
+    const prev = !r.isBot && r.problemTimings.length > 0
+      ? r.problemTimings[r.problemTimings.length - 1]
+      : 0;
+    const elapsed = Math.max(prev, Math.round(Date.now() - startedAt));
     r.score++;
+    if (!r.isBot) {
+      r.problemTimings.push(elapsed);
+    }
     if (r.score >= length) {
-      r.finishMs = Date.now() - startedAt;
+      r.finishMs = elapsed;
     }
     emit('advance', { laneId: r.id, score: r.score, finishMs: r.finishMs });
     if (r.id === 'player' && r.score >= length) {
