@@ -25,18 +25,15 @@ export default defineConfig({
   // Mirror of wrangler.jsonc's alias. wrangler's alias config doesn't
   // propagate to vitest-pool-workers' Vite resolution, so we set it here too.
   // See worker/username-validator.js for why obscenity needs aliasing.
-  // Inline/optimize obscenity for SSR so workerd never tries to resolve its
-  // nested CJS requires via filesystem paths (which breaks when the repo path
-  // contains spaces like "Application Support").
   resolve: {
     alias: {
       obscenity: "./node_modules/obscenity/dist/index.js",
     },
   },
-  // Bundle obscenity with Vite so workerd never falls back to its CJS require
-  // handler, which fails when the checkout path contains spaces (e.g.
-  // "Application Support" encoded as "%20").
   test: {
+    // Pre-bundle obscenity into one ESM module so workerd never runs its
+    // internal CJS require() calls through vitest-pool-workers' module fallback
+    // service, which fails on %20 when the checkout path contains spaces.
     deps: {
       optimizer: {
         ssr: {
