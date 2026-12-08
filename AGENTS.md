@@ -317,17 +317,21 @@ race backdate `state.raceStartedAt` after the countdown to a human pace
 
 ## Active verification: the superhuman-pace captcha
 
-The captain's chosen anti-cheat direction is active verification, not tighter
-passive bounds: the flat 200 ms floor stays, and a server-timed finish faster
-than `CAPTCHA_TRIGGER_MS_PER_PROBLEM` (500 ms/problem; evidence in the constant's
-comment in `worker/plausibility.js`) makes the room hold that racer's row and
-offer 3 fresh arithmetic problems via a targeted `captcha` message, with
-`CAPTCHA_PROBLEM_COUNT × CAPTCHA_MS_PER_PROBLEM` (12 s) to answer all three.
-Only the standard ten-problem race is ever challenged — `needsCaptchaTrigger`
-gates on `CANONICAL_RACE_LENGTH`, because that rate is what the evidence covers
-and what a leaderboard ranks; a five-problem private room is fast for honest
-reasons and has no board to reach. Pass → the row inserts normally; wrong answer
-or deadline → `insertRaceResult` is called with a plausibility override storing
+The captain's chosen anti-cheat direction (Option B) keeps instant local answer
+checking during races and uses Cloudflare Turnstile for active verification:
+the flat 200 ms passive floor stays, and a server-timed finish at or faster
+than `CAPTCHA_TRIGGER_MS_PER_PROBLEM` (650 ms/problem, inclusive `<=`, closing
+the old >=5,000 ms bypass; evidence in `worker/plausibility.js`) makes the room
+hold that racer's row and send a targeted `captcha` message
+(`provider: 'turnstile'`, `siteKey`, `challengeId`, `action`, `remainingMs`)
+with `CAPTCHA_TIMEOUT_MS` (60 s) to submit a Turnstile token via
+`captcha-token`. Only the standard ten-problem race is ever challenged —
+`needsCaptchaTrigger` gates on `CANONICAL_RACE_LENGTH`, because that rate is
+what the evidence covers and what a leaderboard ranks; a five-problem private
+room is fast for honest reasons and has no board to reach. Pass (via
+Cloudflare `siteverify`) → the row inserts normally; rejected/invalid token,
+deadline, supersede, or missing Turnstile keys (`captcha_unconfigured`, fail
+closed) → `insertRaceResult` is called with a plausibility override storing
 `suspect=1`/`captcha_*`, which excludes the row from leaderboards and
 recent-finishes through the existing `suspect = 0` predicates. Never a ban.
 
@@ -339,14 +343,14 @@ whole shape of the lifecycle, and every part of it follows:
   so the budget runs from *their* finish. Issuing at race end would aim the
   clock at whoever waited longest for the stragglers — which is always the fast
   racer the feature exists to check.
-- Only their own answers, their own deadline, or their own next challenge
-  (settled as `captcha_superseded`) settle it. `handleRematch`,
+- Only their own token submission, their own deadline, or their own next
+  challenge (settled as `captcha_superseded`) settle it. `handleRematch`,
   `removePlayer` and a room reset all leave it alone; `resetForRace` explicitly
   does not clear `captchaChallenges`. A host must not be able to fail a guest's
   verification by clicking Race Again.
-- It is self-contained: the challenge carries the `difficulty` it was drawn at
-  and the row payload itself, so nothing the room does later can change what it
-  grades or stores.
+- It is self-contained: the challenge carries the `challengeId`, `action`, and
+  the row payload itself, so nothing the room does later can change what it
+  verifies or stores.
 - **Issuing it transfers ownership of that race's row, permanently.**
   `issueCaptchaChallenge` sets `player.resultHeld`, and `queueRaceResults`
   skips on that flag — never on "a challenge is still open". Because the
@@ -359,15 +363,19 @@ whole shape of the lifecycle, and every part of it follows:
   `publicPlayer()` strips it.
 - Client-side it is a room-lifetime overlay (`captcha-ui.js` over
   `captcha-session.js`), attached in `enterRoom` and mounted on `document.body`,
-  never inside the race screen. `handleHello` re-offers a pending challenge on
-  every reconnect, and that is only useful if the listener survives a full page
+  never inside the race screen. It lazy-loads the Turnstile script only when a
+  challenge arrives. `handleHello` re-offers a pending challenge on every
+  reconnect, and that is only useful if the listener survives a full page
   reload onto the room lobby.
 
 Other invariants that are easy to break:
 
-- Answers never leave the DO: the challenge stores a seed; problems regenerate
-  from it for grading (`server/captcha.js`). The `captcha` wire message carries
-  `problem` strings only — unlike `race-start`, which ships the full sequence.
+- `TURNSTILE_SECRET_KEY` never leaves the DO; only the public `TURNSTILE_SITE_KEY`
+  rides the `captcha` wire message. When either key is missing from `env`,
+  `issueCaptchaChallenge` fails closed (`captcha_unconfigured`).
+- `handleCaptchaToken` sets `challenge.verifying = true` before awaiting
+  `verifyTurnstileToken` (an outbound `fetch`, across which the DO input gate
+  is open) so concurrent token frames or alarm ticks cannot race settlement.
 - `state.captchaChallenges` is server-only: `publicState()` strips it like the
   player fields.
 - A challenge is keyed to its seat (resolved through `playerFor`) and

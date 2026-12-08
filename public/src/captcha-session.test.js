@@ -1,5 +1,5 @@
-// Client verification lifecycle. Runs under node:test with mock.timers, which
-// is why the lifecycle lives in a module with no DOM in it.
+// Client Turnstile verification lifecycle. Runs under node:test with
+// mock.timers, which is why the lifecycle lives in a module with no DOM in it.
 //
 // One trap inherited from the other runner tests: tick(ms) fires only the
 // timers already due when it is called, so a repeating interval has to be
@@ -15,9 +15,9 @@ import {
   NOTICE_MS,
 } from './captcha-session.js';
 
-const PROBLEMS = [{ problem: '7 × 8' }, { problem: '9 + 4' }, { problem: '12 ÷ 3' }];
+const SITE_KEY = '1x00000000000000000000AA';
 
-function makeSession({ remainingMs = 12000 } = {}) {
+function makeSession({ remainingMs = 60000 } = {}) {
   const sent = [];
   const views = [];
   const session = createCaptchaSession({
@@ -29,7 +29,15 @@ function makeSession({ remainingMs = 12000 } = {}) {
     sent,
     views,
     last: () => views[views.length - 1],
-    offer: (over = {}) => session.receive({ type: 'captcha', problems: PROBLEMS, remainingMs, ...over }),
+    offer: (over = {}) => session.receive({
+      type: 'captcha',
+      provider: 'turnstile',
+      siteKey: SITE_KEY,
+      challengeId: 'chal-1',
+      action: 'race-verify',
+      remainingMs,
+      ...over,
+    }),
   };
 }
 
@@ -47,19 +55,19 @@ function advance(ms, step = 1000) {
   for (let left = ms; left > 0; left -= step) mock.timers.tick(Math.min(step, left));
 }
 
-describe('captcha session', () => {
+describe('captcha session (Turnstile)', () => {
   test('an offer with no race in progress still opens the challenge', () => {
     withTimers(() => {
-      // The reload case: the tab came back on the room lobby and the server
-      // re-offered. Nothing about a race is involved in getting it on screen.
-      const h = makeSession({ remainingMs: 8000 });
+      const h = makeSession({ remainingMs: 45000 });
       assert.equal(h.session.active, false);
 
       assert.equal(h.offer(), true);
 
       assert.equal(h.session.active, true);
-      assert.equal(h.last().problem, '7 × 8');
-      assert.equal(h.last().secondsLeft, 8);
+      assert.equal(h.last().siteKey, SITE_KEY);
+      assert.equal(h.last().challengeId, 'chal-1');
+      assert.equal(h.last().verifying, true);
+      assert.equal(h.last().secondsLeft, 45);
     });
   });
 
@@ -71,35 +79,29 @@ describe('captcha session', () => {
       assert.equal(h.last().secondsLeft, 3);
 
       // Same challenge, re-offered on a new socket with the remainder.
-      h.session.receive({ type: 'captcha', problems: PROBLEMS.slice(1), remainingMs: 2500 });
+      h.offer({ remainingMs: 2500 });
 
-      assert.equal(h.last().problem, '9 + 4');
       assert.equal(h.last().secondsLeft, 3);
       advance(2000);
       assert.equal(h.last().secondsLeft, 1);
     });
   });
 
-  test('answers go to the server one at a time and end in Checking', () => {
+  test('submitting a Turnstile token sends captcha-token once and enters Checking', () => {
     withTimers(() => {
       const h = makeSession();
       h.offer();
 
-      assert.equal(h.session.submit('56'), true);
-      assert.equal(h.last().problem, '9 + 4');
-      assert.equal(h.session.submit('13'), true);
-      assert.equal(h.session.submit('4'), true);
+      assert.equal(h.session.submitToken('  '), false);
+      assert.equal(h.session.submitToken('ts-token-abc'), true);
 
-      assert.deepEqual(h.sent, [
-        { type: 'captcha-answer', value: '56' },
-        { type: 'captcha-answer', value: '13' },
-        { type: 'captcha-answer', value: '4' },
-      ]);
-      assert.equal(h.last().problem, 'Checking…');
+      assert.deepEqual(h.sent, [{ type: 'captcha-token', token: 'ts-token-abc' }]);
+      assert.equal(h.last().status, 'Checking…');
+      assert.equal(h.last().verifying, false);
       assert.equal(h.last().secondsLeft, null);
-      // Nothing more is accepted; the server owns the outcome from here.
-      assert.equal(h.session.submit('99'), false);
-      assert.equal(h.sent.length, 3);
+      // Duplicate token submissions are ignored while server verifies.
+      assert.equal(h.session.submitToken('ts-token-2'), false);
+      assert.equal(h.sent.length, 1);
     });
   });
 
@@ -117,23 +119,32 @@ describe('captcha session', () => {
     });
   });
 
+  test('an unsolicited captcha_unconfigured verdict still surfaces its notice', () => {
+    withTimers(() => {
+      const h = makeSession();
+      assert.equal(h.session.receive({
+        type: 'captcha-result', verified: false, reason: 'captcha_unconfigured',
+      }), true);
+
+      assert.match(h.last().message, /temporarily unavailable/);
+      mock.timers.tick(NOTICE_MS);
+      assert.equal(h.last(), null);
+    });
+  });
+
   test('a verdict that never arrives settles as unconfirmed, claiming nothing', () => {
     withTimers(() => {
       const h = makeSession({ remainingMs: 12000 });
       h.offer();
-      h.session.submit('56');
-      h.session.submit('13');
-      h.session.submit('4');
-      // Socket died after the last answer: the banner would otherwise sit on
-      // "Checking…" with no way out and the input still live.
+      h.session.submitToken('ts-token-abc');
       assert.equal(h.session.active, true);
 
       advance(12000 + VERDICT_GRACE_MS);
 
       assert.equal(h.session.active, false);
       assert.equal(h.last().message, 'Verification couldn\'t be confirmed for this race.');
-      assert.equal(h.last().answering, false);
-      assert.equal(h.session.submit('7'), false);
+      assert.equal(h.last().verifying, false);
+      assert.equal(h.session.submitToken('ts-token-2'), false);
     });
   });
 
@@ -166,17 +177,13 @@ describe('captcha session', () => {
 });
 
 describe('verdict wording', () => {
-  test('a timeout is not reported as a failed answer', () => {
-    // `captcha_timeout` is the string the server emits; it is also what the
-    // row's suspect_reason says, and a racer who ran out of time was not
-    // caught answering wrongly.
+  test('distinguishes timeout, failure, supersede, unconfigured, and pass', () => {
     assert.match(verdictMessage({ verified: false, reason: 'captcha_timeout' }), /timed out/);
     assert.match(verdictMessage({ verified: false, reason: 'captcha_failed' }), /failed/);
-    // A reissue settles the old challenge while its budget was still live:
-    // neither a wrong answer nor running out of time.
     const superseded = verdictMessage({ verified: false, reason: 'captcha_superseded' });
     assert.match(superseded, /new race started/);
     assert.doesNotMatch(superseded, /failed|timed out/);
+    assert.match(verdictMessage({ verified: false, reason: 'captcha_unconfigured' }), /temporarily unavailable/);
     assert.match(verdictMessage({ verified: true }), /counts/);
   });
 

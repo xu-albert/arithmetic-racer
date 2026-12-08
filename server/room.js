@@ -12,12 +12,13 @@ import {
   PROTOCOL_VERSION, MIN_PROTOCOL_VERSION, PROTOCOL_MISMATCH_CODE, isClientProtocolCompatible,
 } from '../public/src/protocol.js';
 import { insertRaceResult, MAX_DEVICE_ID_LENGTH } from '../worker/race-result-store.js';
-import { CAPTCHA_PROBLEM_COUNT, assessPlausibility } from '../worker/plausibility.js';
+import { assessPlausibility } from '../worker/plausibility.js';
 import { containsProfanity } from '../worker/username-validator.js';
-import { logError, KINDS } from '../worker/logger.js';
+import { logError, logWarn, KINDS } from '../worker/logger.js';
 import { buildRaceResultPayload } from './room-stats.js';
 import {
-  needsCaptchaTrigger, newCaptchaSeed, captchaProblems, captchaWireProblems, captchaDeadline,
+  needsCaptchaTrigger, newChallengeId, captchaDeadline, turnstileConfig,
+  verifyTurnstileToken, TURNSTILE_ACTION, MAX_TURNSTILE_TOKEN_LENGTH,
 } from './captcha.js';
 import { createSocketLimiter } from './socket-limit.js';
 import { ADMISSION_HEADER, ADMISSION_NONCE_HEADER, passMatchesIncarnation } from './admission-pass.js';
@@ -144,7 +145,7 @@ const MESSAGE_HANDLERS = new Map([
   ['start-race', (room, conn) => room.handleStartRace(conn)],
   ['answer', (room, conn, msg) => room.handleAnswer(conn, msg)],
   ['catch-up', (room, conn, msg) => room.handleCatchUp(conn, msg)],
-  ['captcha-answer', (room, conn, msg) => room.handleCaptchaAnswer(conn, msg)],
+  ['captcha-token', (room, conn, msg) => room.handleCaptchaToken(conn, msg)],
   ['quit', (room, conn) => room.handleQuit(conn)],
   ['rematch', (room, conn) => room.handleRematch(conn)],
 ]);
@@ -553,8 +554,9 @@ export class RaceRoom extends Server {
     const hasAdmissionPass = (admission === 'fresh' || admission === 'stale')
       && passMatchesIncarnation(this.state.incarnation, passNonce);
     const admissionIncarnation = hasAdmissionPass ? (this.state.incarnation ?? null) : null;
+    const remoteIp = ctx?.request?.headers?.get('cf-connecting-ip') ?? null;
     connection.setState({
-      ...(connection.state ?? {}), userId, username, hasAdmissionPass, admissionIncarnation,
+      ...(connection.state ?? {}), userId, username, hasAdmissionPass, admissionIncarnation, remoteIp,
     });
 
     // Don't add player yet — wait for `hello`.
@@ -698,9 +700,9 @@ export class RaceRoom extends Server {
     }
 
     // Captcha verification deadlines. A challenge that reaches its deadline
-    // records as timed-out; the player is told in the captcha-result message.
+    // records as timed-out; skip one whose siteverify request is in flight.
     for (const [pid, ch] of Object.entries(this.state.captchaChallenges ?? {})) {
-      if (ch.deadline <= now) {
+      if (ch.deadline <= now && !ch.verifying) {
         await this.resolveCaptchaChallenge(pid, 'timeout');
         mutated = true;
       }
@@ -1292,33 +1294,56 @@ export class RaceRoom extends Server {
   }
 
   /**
-   * Grade one captcha answer from the challenged seat. The challenge is keyed
-   * to the seat (resolved through playerFor, so presenting someone else's
-   * broadcast id is not enough), single-use, and silently ignored when nothing
-   * is pending — a wrong guess must not learn whether a challenge exists.
+   * Verify a Cloudflare Turnstile token from the challenged seat. The
+   * challenge is keyed to the seat (resolved through playerFor, so presenting
+   * someone else's broadcast id is not enough), single-use, and silently
+   * ignored when nothing is pending or verification is already in flight.
    */
-  async handleCaptchaAnswer(connection, msg) {
+  async handleCaptchaToken(connection, msg) {
     const player = this.playerFor(connection);
     if (!player) return;
     const challenge = this.state.captchaChallenges?.[player.id];
-    if (!challenge) return;
+    if (!challenge || challenge.verifying) return;
 
     if (Date.now() > challenge.deadline) {
       await this.resolveCaptchaChallenge(player.id, 'timeout');
       return;
     }
 
-    const problems = captchaProblems(challenge.seed, challenge.difficulty, challenge.count);
-    if (validateAnswer(problems[challenge.index], msg.value)) {
-      challenge.index += 1;
-      if (challenge.index >= challenge.count) {
-        await this.resolveCaptchaChallenge(player.id, 'pass');
-        return;
-      }
-      await this.persist();
-    } else {
+    const token = typeof msg.token === 'string' ? msg.token.trim() : '';
+    if (!token || token.length > MAX_TURNSTILE_TOKEN_LENGTH) {
       await this.resolveCaptchaChallenge(player.id, 'failed');
+      return;
     }
+
+    const cfg = turnstileConfig(this.env);
+    if (!cfg) {
+      logWarn(KINDS.TURNSTILE_NOT_CONFIGURED, new Error('Turnstile keys missing during verification'), {
+        roomId: this.name,
+        playerId: player.id,
+      });
+      await this.resolveCaptchaChallenge(player.id, 'unconfigured');
+      return;
+    }
+
+    // Lock before awaiting the siteverify subrequest: the DO input gate stays
+    // open across fetch(), so a duplicate token frame or alarm tick must not
+    // race this verification.
+    challenge.verifying = true;
+    const result = await verifyTurnstileToken({
+      secretKey: cfg.secretKey,
+      token,
+      challengeId: challenge.id,
+      remoteIp: connection.state?.remoteIp ?? null,
+      expectedAction: challenge.action ?? TURNSTILE_ACTION,
+    });
+    if (result.networkError) {
+      logWarn(KINDS.TURNSTILE_VERIFY_FAILED, new Error(result.errorCodes.join(',') || 'siteverify_error'), {
+        roomId: this.name,
+        playerId: player.id,
+      });
+    }
+    await this.resolveCaptchaChallenge(player.id, result.ok ? 'pass' : 'failed');
   }
 
   async handleQuit(connection) {
@@ -1391,70 +1416,78 @@ export class RaceRoom extends Server {
   }
 
   /**
-   * TypeRacer-style active verification, chosen over tighter passive bounds:
-   * a human (not bot) whose server-timed finish is faster than a plausible
-   * sustained human rate must answer a few fresh arithmetic problems before
-   * the result is recorded. Called the moment that racer finishes, so the
-   * response budget runs from their finish rather than from an race end they
-   * may be waiting minutes for.
+   * Active human verification via Cloudflare Turnstile: a human (not bot)
+   * whose server-timed finish is at or faster than the superhuman-pace trigger
+   * must complete a Turnstile check before the result counts on leaderboards.
+   * Called the moment that racer finishes, so the response budget runs from
+   * their finish rather than from a race end they may be waiting minutes for.
    *
-   * Server-authoritative by construction — the seed is drawn here, the
-   * problems are regenerated to grade, and only the problem strings reach the
-   * client. Single-use: resolveCaptchaChallenge deletes the challenge, so a
-   * graded set can never be replayed.
+   * Single-use: resolveCaptchaChallenge deletes the challenge, and
+   * handleCaptchaToken locks it while siteverify is in flight.
    *
    * Config cannot change while the room is racing (room-config-rules.js), so
    * the live difficulty and length ARE this race's, and the challenge keeps
-   * its own copy of both from here on.
+   * its own copy of the built payload from here on.
    */
   issueCaptchaChallenge(player) {
     if (player.isBot || !player.deviceId) return;
     const race = { difficulty: this.state.difficulty, raceLength: this.state.raceLength };
     if (!needsCaptchaTrigger(player.finishMs, race.raceLength)) return;
 
-    // Racing again without answering abandons the previous challenge, and this
+    // Racing again without verifying abandons the previous challenge, and this
     // key is about to be overwritten, so settle it rather than lose the row it
     // holds. The outcome is 'superseded', not 'timeout': the old budget was
-    // still live and the racer may have been mid-answer, and the stored reason
-    // has to say what actually happened or captcha_timeout rows stop
-    // distinguishing genuine abandonments. Fire-and-forget: the finish path
-    // must not suspend on a database write, and resolveCaptchaChallenge takes
-    // the challenge out of state before it does anything asynchronous.
+    // still live and the stored reason has to say what actually happened.
     if (this.state.captchaChallenges?.[player.id]) {
       this.resolveCaptchaChallenge(player.id, 'superseded')
         .catch((e) => logError(KINDS.RACE_RESULT_DB, e, { roomId: this.name, playerId: player.id, phase: 'captcha_reissue' }));
     }
 
+    // Snapshot the result row now: the build-before-insert rule from
+    // queueRaceResults applies equally to a row that inserts later — a
+    // reconfigured or restarted room must not rewrite a held payload.
+    const payload = buildRaceResultPayload(player, { id: this.state.id, lastRace: race });
+    // This race's row is owned by the verification path from here on,
+    // whichever way it settles, so finishRace() must always stand down.
+    player.resultHeld = true;
+
+    const cfg = turnstileConfig(this.env);
+    if (!cfg) {
+      // Fail closed when Turnstile keys are not configured: never let an
+      // unverified superhuman finish reach public leaderboards.
+      logWarn(KINDS.TURNSTILE_NOT_CONFIGURED, new Error('Turnstile keys missing; holding finish as suspect'), {
+        roomId: this.name,
+        playerId: player.id,
+      });
+      const reason = 'captcha_unconfigured';
+      this.sendToSeat(player, JSON.stringify({ type: 'captcha-result', verified: false, reason }));
+      this.queueRaceResult({ playerId: player.id, payload, override: { suspect: 1, reason }, raceAt: Date.now() });
+      return;
+    }
+
     const challenge = {
+      id: newChallengeId(),
       playerId: player.id,
-      seed: newCaptchaSeed(),
-      difficulty: race.difficulty,
-      count: CAPTCHA_PROBLEM_COUNT,
-      index: 0,
+      action: TURNSTILE_ACTION,
       deadline: captchaDeadline(Date.now()),
-      // Snapshot the result row now: the build-before-insert rule from
-      // queueRaceResults applies equally to a row that inserts later — a
-      // reconfigured or restarted room must not rewrite a held payload.
-      payload: buildRaceResultPayload(player, { id: this.state.id, lastRace: race }),
+      payload,
+      verifying: false,
     };
     (this.state.captchaChallenges ??= {})[player.id] = challenge;
-    // This race's row is the challenge's to write from here on, whichever way
-    // it settles. Recorded on the player rather than inferred from the
-    // challenge still being open: a challenge that settles mid-race — now the
-    // normal case, since it opens at this racer's own finish — is deleted long
-    // before finishRace() runs, and the race-end insert must still stand down.
-    player.resultHeld = true;
     this.offerCaptcha(player, challenge);
   }
 
-  /** Send a seat its pending challenge (or the remainder of one, on resend). */
+  /** Send a seat its pending Turnstile challenge (on open or reconnect). */
   offerCaptcha(player, challenge = this.state.captchaChallenges?.[player.id]) {
-    if (!challenge) return;
-    const remaining = captchaProblems(challenge.seed, challenge.difficulty, challenge.count)
-      .slice(challenge.index);
+    if (!challenge || challenge.verifying) return;
+    const cfg = turnstileConfig(this.env);
+    if (!cfg) return;
     this.sendToSeat(player, JSON.stringify({
       type: 'captcha',
-      problems: captchaWireProblems(remaining),
+      provider: 'turnstile',
+      siteKey: cfg.siteKey,
+      challengeId: challenge.id,
+      action: challenge.action ?? TURNSTILE_ACTION,
       // Relative, not the absolute deadline: the client's clock may be minutes
       // off the DO's, and a re-offer after a reconnect has to show what is
       // actually left rather than a fresh budget.

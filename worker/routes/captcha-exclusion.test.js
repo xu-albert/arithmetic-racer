@@ -102,6 +102,18 @@ describe("captcha-unverified rows vs public surfaces", () => {
     expect(await feedRows()).toHaveLength(0);
   });
 
+  it("a captcha_unconfigured row is excluded from both surfaces too", async () => {
+    await seedUser({ id: "u-unconf", username: "unconfigured" });
+    await insertRaceResult(
+      env,
+      basePayload({ user_id: "u-unconf" }),
+      { suspect: 1, reason: "captcha_unconfigured" },
+    );
+
+    expect(await boardRows()).toHaveLength(0);
+    expect(await feedRows()).toHaveLength(0);
+  });
+
   it("a passed (verified) row from the same trigger zone counts normally", async () => {
     await seedUser({ id: "u-pass", username: "legit" });
     const stored = await insertRaceResult(env, basePayload({ user_id: "u-pass" }));

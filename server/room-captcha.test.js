@@ -1,15 +1,19 @@
-// Active-verification (captcha) flow, end to end against the real room DO and
-// D1: the trigger at race end, held rows, grading, single-use, the timeout
-// path, cross-player isolation, wire hygiene, and the quickmatch variant.
+// Active-verification (Cloudflare Turnstile) flow, end to end against the real
+// room DO and D1: the trigger at finish (including >=5000ms up to 6500ms),
+// held rows, siteverify pass/fail, unconfigured fail-closed, single-use,
+// timeout path, cross-player isolation, wire hygiene, and the quickmatch variant.
 //
 // Harness mirrors server/room-config.test.js: fake connections, handlers
-// called directly, real D1 via cloudflare:test.
+// called directly, real D1 via cloudflare:test, outbound siteverify stubbed.
 
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { env, runInDurableObject } from "cloudflare:test";
 
-import { captchaProblems } from "./captcha.js";
-import { CAPTCHA_PROBLEM_COUNT, CAPTCHA_MS_PER_PROBLEM } from "../worker/plausibility.js";
+import { TURNSTILE_VERIFY_URL, TURNSTILE_ACTION } from "./captcha.js";
+import { CAPTCHA_TIMEOUT_MS } from "../worker/plausibility.js";
+
+let turnstileVerdict = { success: true };
+let siteverifyCalls = [];
 
 function makeConn(label) {
   return {
@@ -17,7 +21,7 @@ function makeConn(label) {
     id: "sock-" + crypto.randomUUID(),
     sent: [],
     // A socket the Worker let through carrying a pass (see onConnect).
-    state: { hasAdmissionPass: true },
+    state: { hasAdmissionPass: true, remoteIp: "203.0.113.9" },
     send(s) { this.sent.push(JSON.parse(s)); },
     setState(s) { this.state = s; },
     lastOf(type) { return [...this.sent].reverse().find((m) => m.type === type) ?? null; },
@@ -86,14 +90,14 @@ async function raceToFinish(room, conns) {
  * human pace (~800 ms/problem, no trigger). Leaves the room in 'finished'
  * with a pending challenge for `fast`.
  */
-async function raceWithOneTrigger(room, fast, others, starter = fast.conn) {
+async function raceWithOneTrigger(room, fast, others, starter = fast.conn, fastElapsedMs = 3500) {
   await room.handleStartRace(starter);
   await runCountdown(room);
   // Slow players first, against a backdated clock that gives them ~800ms/problem.
   room.state.raceStartedAt = Date.now() - 8000;
   await raceToFinish(room, others);
-  // Then the fast player against a fresh backdate: ~350ms/problem.
-  room.state.raceStartedAt = Date.now() - 3500;
+  // Then the fast player against a fresh backdate.
+  room.state.raceStartedAt = Date.now() - fastElapsedMs;
   await raceToFinish(room, [fast.conn]);
   expect(room.state.state).toBe("finished");
 }
@@ -123,18 +127,6 @@ function challengeFor(room, conn) {
   return room.state.captchaChallenges?.[player.id] ?? null;
 }
 
-/** The graded problems for a challenge — same derivation the server grades with. */
-function problemsOf(room, challenge) {
-  return captchaProblems(challenge.seed, challenge.difficulty, challenge.count);
-}
-
-async function answerCaptcha(room, conn, challenge, count) {
-  const problems = problemsOf(room, challenge);
-  for (let i = 0; i < count; i++) {
-    await room.handleCaptchaAnswer(conn, { type: "captcha-answer", value: String(problems[i].answer) });
-  }
-}
-
 async function rowsForRoom(room) {
   const res = await env.DB.prepare(
     "SELECT * FROM race_results WHERE room_id = ? ORDER BY device_id"
@@ -144,10 +136,28 @@ async function rowsForRoom(room) {
 
 beforeEach(async () => {
   await env.DB.exec("DELETE FROM race_results");
+  turnstileVerdict = { success: true };
+  siteverifyCalls = [];
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (url === TURNSTILE_VERIFY_URL) {
+      const body = JSON.parse(init.body);
+      siteverifyCalls.push(body);
+      const responseBody = typeof turnstileVerdict === "function"
+        ? turnstileVerdict(body)
+        : { action: TURNSTILE_ACTION, cdata: body.idempotency_key, ...turnstileVerdict };
+      return Response.json(responseBody);
+    }
+    throw new Error(`Unexpected outbound fetch in test: ${url}`);
+  });
 });
 
-describe("private room — the captcha trigger", () => {
-  it("challenges only the superhuman-paced player, sends no answers, holds the row", async () => {
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe("private room — the Turnstile trigger", () => {
+  it("challenges only the superhuman-paced player with Turnstile offer and holds the row", async () => {
     const host = makeConn("host");
     const guest = makeConn("guest");
     await withRoom([host, guest], async (room) => {
@@ -159,13 +169,19 @@ describe("private room — the captcha trigger", () => {
       expect(hostChallenge).toBeTruthy();
       expect(challengeFor(room, guest)).toBeNull();
 
-      // The challenged seat got the problems; answers are not on the wire.
+      // The challenged seat got the Turnstile offer (no arithmetic problems, no secrets).
       const msg = host.lastOf("captcha");
-      expect(msg).toBeTruthy();
-      expect(msg.problems).toHaveLength(hostChallenge.count);
-      for (const p of msg.problems) {
-        expect(Object.keys(p)).toEqual(["problem"]);
-      }
+      expect(msg).toMatchObject({
+        type: "captcha",
+        provider: "turnstile",
+        siteKey: env.TURNSTILE_SITE_KEY,
+        challengeId: hostChallenge.id,
+        action: TURNSTILE_ACTION,
+      });
+      expect(msg.remainingMs).toBeGreaterThan(CAPTCHA_TIMEOUT_MS - 5000);
+      expect(msg.remainingMs).toBeLessThanOrEqual(CAPTCHA_TIMEOUT_MS);
+      expect("problems" in msg).toBe(false);
+      expect(JSON.stringify(msg)).not.toContain(env.TURNSTILE_SECRET_KEY);
       expect(guest.lastOf("captcha")).toBeNull();
 
       // The clean player's row is already in; the held row is not.
@@ -173,6 +189,20 @@ describe("private room — the captcha trigger", () => {
       expect(rows).toHaveLength(1);
       expect(rows[0].finished).toBe(1);
       expect(rows[0].suspect).toBe(0);
+    });
+  });
+
+  it("closes the old >=5000ms bypass by challenging a 5000ms (120 PPM) finish", async () => {
+    const host = makeConn("host");
+    const guest = makeConn("guest");
+    await withRoom([host, guest], async (room) => {
+      await join(room, host, "Host", "dev-host");
+      await join(room, guest, "Guest", "dev-guest");
+      await raceWithOneTrigger(room, { conn: host }, [guest], host, 5000);
+
+      expect(challengeFor(room, host)).toBeTruthy();
+      expect(host.lastOf("captcha")?.provider).toBe("turnstile");
+      expect(challengeFor(room, guest)).toBeNull();
     });
   });
 
@@ -196,7 +226,7 @@ describe("private room — the captcha trigger", () => {
     });
   });
 
-  it("never puts the challenge on the broadcast wire", async () => {
+  it("never puts the challenge or Turnstile secret on the broadcast wire", async () => {
     const host = makeConn("host");
     const guest = makeConn("guest");
     await withRoom([host, guest], async (room) => {
@@ -213,7 +243,31 @@ describe("private room — the captcha trigger", () => {
         expect(stateMsg).toBeTruthy();
         expect("captchaChallenges" in stateMsg.state).toBe(false);
         expect(JSON.stringify(stateMsg)).not.toContain("captchaChallenges");
+        expect(JSON.stringify(stateMsg)).not.toContain(env.TURNSTILE_SECRET_KEY);
       }
+    });
+  });
+
+  it("fails closed as captcha_unconfigured when Turnstile keys are missing", async () => {
+    const host = makeConn("host");
+    const guest = makeConn("guest");
+    await withRoom([host, guest], async (room) => {
+      room.env = { ...room.env, TURNSTILE_SITE_KEY: "", TURNSTILE_SECRET_KEY: "" };
+      await join(room, host, "Host", "dev-host");
+      await join(room, guest, "Guest", "dev-guest");
+      await raceWithOneTrigger(room, { conn: host }, [guest]);
+
+      expect(challengeFor(room, host)).toBeNull();
+      expect(host.lastOf("captcha")).toBeNull();
+      expect(host.lastOf("captcha-result")).toEqual({
+        type: "captcha-result", verified: false, reason: "captcha_unconfigured",
+      });
+
+      const rows = await rowsForRoom(room);
+      expect(rows).toHaveLength(2);
+      const hostRow = rows.find((r) => r.device_id === "dev-host");
+      expect(hostRow.suspect).toBe(1);
+      expect(hostRow.suspect_reason).toBe("captcha_unconfigured");
     });
   });
 });
@@ -231,16 +285,12 @@ describe("private room — the challenge belongs to the racer, not the race", ()
       room.state.raceStartedAt = Date.now() - 3500;
       await raceToFinish(room, [fast]);
 
-      // The straggler has not finished, so the race has not ended — and the
-      // challenge is already on its way to the racer who earned it.
       expect(room.state.state).toBe("racing");
       const challenge = challengeFor(room, fast);
       expect(challenge).toBeTruthy();
-      expect(fast.lastOf("captcha")).toBeTruthy();
+      expect(fast.lastOf("captcha")?.provider).toBe("turnstile");
       expect(slow.lastOf("captcha")).toBeNull();
 
-      // The budget is anchored to that finish: waiting on a straggler for
-      // another 40 seconds does not spend any of it.
       const deadline = challenge.deadline;
       room.state.raceStartedAt = Date.now() - 40000;
       await raceToFinish(room, [slow]);
@@ -259,12 +309,9 @@ describe("private room — the challenge belongs to the racer, not the race", ()
       await join(room, guest, "Guest", "dev-guest");
       await raceWithOneTrigger(room, { conn: guest }, [host], host);
 
-      const challenge = challengeFor(room, guest);
-      expect(challenge).toBeTruthy();
+      expect(challengeFor(room, guest)).toBeTruthy();
       guest.sent.length = 0;
 
-      // Two clicks from the host — Play Again, then Race Again — land well
-      // inside the guest's response window.
       await room.handleRematch(host);
 
       expect(room.state.state).toBe("lobby");
@@ -273,8 +320,7 @@ describe("private room — the challenge belongs to the racer, not the race", ()
       const afterRematch = await rowsForRoom(room);
       expect(afterRematch.map((r) => r.device_id)).toEqual(["dev-host"]);
 
-      // The guest finishes verifying on their own time and the row counts.
-      await answerCaptcha(room, guest, challenge, challenge.count);
+      await room.handleCaptchaToken(guest, { type: "captcha-token", token: "valid-token" });
 
       expect(guest.lastOf("captcha-result")).toMatchObject({ verified: true });
       const rows = await rowsForRoom(room);
@@ -284,7 +330,7 @@ describe("private room — the challenge belongs to the racer, not the race", ()
     });
   });
 
-  it("re-offers a pending challenge to a reloaded tab after the room has reset", async () => {
+  it("re-offers a pending Turnstile challenge to a reloaded tab after the room has reset", async () => {
     const host = makeConn("host");
     const guest = makeConn("guest");
     const conns = [host, guest];
@@ -294,21 +340,22 @@ describe("private room — the challenge belongs to the racer, not the race", ()
       await raceWithOneTrigger(room, { conn: guest }, [host], host);
 
       const challenge = challengeFor(room, guest);
-      await answerCaptcha(room, guest, challenge, 1);
       const guestRacerId = room.playerFor(guest).racerId;
       await room.handleRematch(host);
       expect(room.state.state).toBe("lobby");
 
-      // A reload, not a socket blip: a brand new connection presenting the
-      // stored racerId, with no race in progress to hand the message to.
       const guest2 = makeConn("guest-2");
       conns.push(guest2);
       await room.handleHello(guest2, { type: "hello", playerId: guestRacerId, handle: "Guest" });
 
       const msg = guest2.lastOf("captcha");
-      expect(msg).toBeTruthy();
-      expect(msg.problems).toHaveLength(challenge.count - 1);
-      for (const p of msg.problems) expect(Object.keys(p)).toEqual(["problem"]);
+      expect(msg).toMatchObject({
+        type: "captcha",
+        provider: "turnstile",
+        siteKey: env.TURNSTILE_SITE_KEY,
+        challengeId: challenge.id,
+        action: TURNSTILE_ACTION,
+      });
       expect(msg.remainingMs).toBeGreaterThan(0);
     });
   });
@@ -323,11 +370,9 @@ describe("private room — one row per racer per race, whenever the challenge se
       await join(room, slow, "Slow", "dev-slow");
       const finishStraggler = await raceFastFirst(room, fast, slow, fast);
 
-      const challenge = challengeFor(room, fast);
-      await answerCaptcha(room, fast, challenge, challenge.count);
+      await room.handleCaptchaToken(fast, { type: "captcha-token", token: "valid-token" });
       expect(await rowsForRoom(room)).toHaveLength(1);
 
-      // The race ends much later. The verified row is already written.
       await finishStraggler();
 
       const rows = await rowsForRoom(room);
@@ -345,16 +390,12 @@ describe("private room — one row per racer per race, whenever the challenge se
       await join(room, slow, "Slow", "dev-slow");
       const finishStraggler = await raceFastFirst(room, fast, slow, fast);
 
-      // Answer nothing; the deadline settles it while the race is still on.
       challengeFor(room, fast).deadline = Date.now() - 1;
       await room.onAlarm();
       expect(room.state.state).toBe("racing");
 
       await finishStraggler();
 
-      // Exactly one row, and it is the unverified one. A second, clean row
-      // here would satisfy every leaderboard predicate and make ignoring the
-      // captcha free for anyone who finishes before their opponent.
       const mine = (await rowsForRoom(room)).filter((r) => r.device_id === "dev-fast");
       expect(mine).toHaveLength(1);
       expect(mine[0].suspect).toBe(1);
@@ -362,7 +403,7 @@ describe("private room — one row per racer per race, whenever the challenge se
     });
   });
 
-  it("a wrong answer mid-race is not overwritten by a clean row at race end", async () => {
+  it("a failed Turnstile verification mid-race is not overwritten by a clean row at race end", async () => {
     const fast = makeConn("fast");
     const slow = makeConn("slow");
     await withRoom([fast, slow], async (room) => {
@@ -370,9 +411,8 @@ describe("private room — one row per racer per race, whenever the challenge se
       await join(room, slow, "Slow", "dev-slow");
       const finishStraggler = await raceFastFirst(room, fast, slow, fast);
 
-      const challenge = challengeFor(room, fast);
-      const wrong = problemsOf(room, challenge)[0].answer + 1;
-      await room.handleCaptchaAnswer(fast, { type: "captcha-answer", value: String(wrong) });
+      turnstileVerdict = { success: false, "error-codes": ["invalid-input-response"] };
+      await room.handleCaptchaToken(fast, { type: "captcha-token", token: "bad-token" });
 
       await finishStraggler();
 
@@ -390,11 +430,9 @@ describe("private room — one row per racer per race, whenever the challenge se
       await join(room, fast, "Fast", "dev-fast");
       await join(room, slow, "Slow", "dev-slow");
       const finishStraggler = await raceFastFirst(room, fast, slow, fast);
-      const challenge = challengeFor(room, fast);
-      await answerCaptcha(room, fast, challenge, challenge.count);
+      await room.handleCaptchaToken(fast, { type: "captcha-token", token: "valid-token" });
       await finishStraggler();
 
-      // Second race, both at a human pace: nothing is held, so both rows write.
       await room.handleRematch(fast);
       await room.handleStartRace(fast);
       await runCountdown(room);
@@ -409,7 +447,7 @@ describe("private room — one row per racer per race, whenever the challenge se
 });
 
 describe("private room — a superseded challenge", () => {
-  it("records captcha_superseded (not captcha_timeout) and reissues three fresh problems on a full budget", async () => {
+  it("records captcha_superseded and reissues a fresh Turnstile challenge on a full budget", async () => {
     const fast = makeConn("fast");
     const slow = makeConn("slow");
     await withRoom([fast, slow], async (room) => {
@@ -417,9 +455,6 @@ describe("private room — a superseded challenge", () => {
       await join(room, slow, "Slow", "dev-slow");
       const finishStraggler = await raceFastFirst(room, fast, slow, fast);
 
-      // The supersede settles fire-and-forget (the finish path must not
-      // suspend on a database write); capture the promise so the row it
-      // writes is awaitable.
       const settles = [];
       const origResolve = room.resolveCaptchaChallenge.bind(room);
       room.resolveCaptchaChallenge = (...args) => {
@@ -428,10 +463,8 @@ describe("private room — a superseded challenge", () => {
         return p;
       };
 
-      // One of three answered before the host rematches into the window.
       const first = challengeFor(room, fast);
       expect(first).toBeTruthy();
-      await answerCaptcha(room, fast, first, 1);
       await finishStraggler();
 
       // Second race, fast again: the pending challenge is superseded.
@@ -442,8 +475,6 @@ describe("private room — a superseded challenge", () => {
       await raceToFinish(room, [fast]);
       await Promise.allSettled(settles);
 
-      // The abandoned challenge's row says what actually happened: the budget
-      // was still live and the racer was mid-answer when the reissue landed.
       const firstRaceRows = (await rowsForRoom(room)).filter((r) => r.device_id === "dev-fast");
       expect(firstRaceRows).toHaveLength(1);
       expect(firstRaceRows[0].suspect).toBe(1);
@@ -451,25 +482,14 @@ describe("private room — a superseded challenge", () => {
       expect(fast.sent.filter((m) => m.type === "captcha-result"))
         .toContainEqual({ type: "captcha-result", verified: false, reason: "captcha_superseded" });
 
-      // Progress on the superseded challenge does not carry: the reissue is
-      // three fresh problems with the full budget, like any other challenge.
       const second = challengeFor(room, fast);
       expect(second).toBeTruthy();
-      expect(second.index).toBe(0);
-      expect(second.count).toBe(CAPTCHA_PROBLEM_COUNT);
+      expect(second.id).not.toBe(first.id);
       const budgetLeft = second.deadline - Date.now();
-      expect(budgetLeft).toBeGreaterThan((CAPTCHA_PROBLEM_COUNT - 1) * CAPTCHA_MS_PER_PROBLEM);
-      expect(budgetLeft).toBeLessThanOrEqual(CAPTCHA_PROBLEM_COUNT * CAPTCHA_MS_PER_PROBLEM);
-      expect(fast.lastOf("captcha").problems).toHaveLength(CAPTCHA_PROBLEM_COUNT);
+      expect(budgetLeft).toBeGreaterThan(CAPTCHA_TIMEOUT_MS - 5000);
+      expect(budgetLeft).toBeLessThanOrEqual(CAPTCHA_TIMEOUT_MS);
 
-      // All three must be answered to pass, and the second race's row then
-      // records clean.
-      const problems = problemsOf(room, second);
-      await answerCaptcha(room, fast, second, CAPTCHA_PROBLEM_COUNT - 1);
-      expect(challengeFor(room, fast)).toBeTruthy();
-      await room.handleCaptchaAnswer(fast, {
-        type: "captcha-answer", value: String(problems[CAPTCHA_PROBLEM_COUNT - 1].answer),
-      });
+      await room.handleCaptchaToken(fast, { type: "captcha-token", token: "valid-token-2" });
       expect(fast.lastOf("captcha-result")).toMatchObject({ verified: true });
       expect(challengeFor(room, fast)).toBeNull();
 
@@ -480,8 +500,8 @@ describe("private room — a superseded challenge", () => {
   });
 });
 
-describe("private room — grading and consequences", () => {
-  it("passing records the held row as clean (single-use afterwards)", async () => {
+describe("private room — Turnstile verification and consequences", () => {
+  it("passing siteverify records the held row as clean and is single-use afterwards", async () => {
     const host = makeConn("host");
     const guest = makeConn("guest");
     await withRoom([host, guest], async (room) => {
@@ -490,7 +510,15 @@ describe("private room — grading and consequences", () => {
       await raceWithOneTrigger(room, { conn: host }, [guest]);
 
       const challenge = challengeFor(room, host);
-      await answerCaptcha(room, host, challenge, challenge.count);
+      await room.handleCaptchaToken(host, { type: "captcha-token", token: "ts-valid-1" });
+
+      expect(siteverifyCalls).toHaveLength(1);
+      expect(siteverifyCalls[0]).toEqual({
+        secret: env.TURNSTILE_SECRET_KEY,
+        response: "ts-valid-1",
+        remoteip: "203.0.113.9",
+        idempotency_key: challenge.id,
+      });
 
       const result = host.lastOf("captcha-result");
       expect(result).toEqual({ type: "captcha-result", verified: true });
@@ -498,23 +526,20 @@ describe("private room — grading and consequences", () => {
 
       const rows = await rowsForRoom(room);
       expect(rows).toHaveLength(2);
-      // Host finished in ~3500ms, guest in ~8000ms — both recorded clean.
       const hostRow = rows.find((r) => r.finish_time_ms < 4000);
       expect(hostRow).toBeTruthy();
       expect(hostRow.finished).toBe(1);
       expect(hostRow.suspect).toBe(0);
-      expect(rows.find((r) => r.finish_time_ms >= 4000)?.suspect).toBe(0);
 
-      // Single-use: further captcha-answers are silently ignored, no extra row.
-      await room.handleCaptchaAnswer(host, { type: "captcha-answer", value: "0" });
-      await room.handleCaptchaAnswer(guest, { type: "captcha-answer", value: "0" });
+      // Single-use: further captcha-token frames are silently ignored, no extra fetch or row.
+      await room.handleCaptchaToken(host, { type: "captcha-token", token: "ts-valid-2" });
+      await room.handleCaptchaToken(guest, { type: "captcha-token", token: "ts-valid-2" });
+      expect(siteverifyCalls).toHaveLength(1);
       expect((await rowsForRoom(room))).toHaveLength(2);
     });
   });
 
   it("passing on a finish under the passive floor says the race will not count", async () => {
-    // The pass proves a person; the 200 ms/problem floor still makes the row
-    // impossibly_fast, so "your race counts" would be a promise the board breaks.
     const host = makeConn("host");
     const guest = makeConn("guest");
     await withRoom([host, guest], async (room) => {
@@ -524,12 +549,11 @@ describe("private room — grading and consequences", () => {
       await runCountdown(room);
       room.state.raceStartedAt = Date.now() - 8000;
       await raceToFinish(room, [guest]);
-      // ~100 ms/problem: inside the trigger zone and under the floor.
+      // ~100 ms/problem: inside the trigger zone and under the 200ms passive floor.
       room.state.raceStartedAt = Date.now() - 1000;
       await raceToFinish(room, [host]);
 
-      const challenge = challengeFor(room, host);
-      await answerCaptcha(room, host, challenge, challenge.count);
+      await room.handleCaptchaToken(host, { type: "captcha-token", token: "ts-valid" });
 
       expect(host.lastOf("captcha-result")).toEqual({
         type: "captcha-result", verified: true, counts: false, reason: "impossibly_fast",
@@ -540,7 +564,7 @@ describe("private room — grading and consequences", () => {
     });
   });
 
-  it("a wrong answer records the race unverified (suspect, captcha_failed)", async () => {
+  it("a rejected Turnstile token records the race unverified (suspect, captcha_failed)", async () => {
     const host = makeConn("host");
     const guest = makeConn("guest");
     await withRoom([host, guest], async (room) => {
@@ -548,10 +572,8 @@ describe("private room — grading and consequences", () => {
       await join(room, guest, "Guest");
       await raceWithOneTrigger(room, { conn: host }, [guest]);
 
-      const challenge = challengeFor(room, host);
-      const problems = problemsOf(room, challenge);
-      const wrong = problems[0].answer + 1;
-      await room.handleCaptchaAnswer(host, { type: "captcha-answer", value: String(wrong) });
+      turnstileVerdict = { success: false, "error-codes": ["timeout-or-duplicate"] };
+      await room.handleCaptchaToken(host, { type: "captcha-token", token: "ts-bad" });
 
       const result = host.lastOf("captcha-result");
       expect(result).toMatchObject({ type: "captcha-result", verified: false, reason: "captcha_failed" });
@@ -563,7 +585,6 @@ describe("private room — grading and consequences", () => {
       expect(held).toBeTruthy();
       expect(held.suspect_reason).toBe("captcha_failed");
       expect(held.finished).toBe(1);
-      // The race still happened and is still the player's own history.
       expect(held.finish_time_ms).toBeGreaterThan(0);
     });
   });
@@ -601,13 +622,10 @@ describe("private room — grading and consequences", () => {
       const pid = room.playerFor(host).id;
       expect(room.state.captchaChallenges[pid]).toBeTruthy();
 
-      // Losing the seat is not a verdict — the racer may still be answering on
-      // a socket that is on its way back.
       await room.removePlayer(pid);
       expect(room.state.captchaChallenges[pid]).toBeTruthy();
       expect(await rowsForRoom(room)).toHaveLength(1);
 
-      // Their own deadline still settles it, seat or no seat.
       room.state.captchaChallenges[pid].deadline = Date.now() - 1;
       await room.onAlarm();
 
@@ -617,7 +635,7 @@ describe("private room — grading and consequences", () => {
     });
   });
 
-  it("another player cannot answer, consume, or even probe the challenge", async () => {
+  it("another player cannot verify, consume, or probe the challenge", async () => {
     const host = makeConn("host");
     const guest = makeConn("guest");
     await withRoom([host, guest], async (room) => {
@@ -625,50 +643,46 @@ describe("private room — grading and consequences", () => {
       await join(room, guest, "Guest");
       await raceWithOneTrigger(room, { conn: host }, [guest]);
 
-      const challenge = challengeFor(room, host);
-      const problems = problemsOf(room, challenge);
-
-      // Guest has no challenge; answering must do nothing at all.
-      await room.handleCaptchaAnswer(guest, { type: "captcha-answer", value: String(problems[0].answer) });
+      await room.handleCaptchaToken(guest, { type: "captcha-token", token: "ts-valid" });
       expect(challengeFor(room, host)).toBeTruthy();
       expect(guest.lastOf("captcha-result")).toBeNull();
       expect(guest.errors()).toEqual([]);
+      expect(siteverifyCalls).toHaveLength(0);
 
-      // A brand-new arrival cannot probe either.
       const stranger = makeConn("stranger");
       await join(room, stranger, "Zed");
-      await room.handleCaptchaAnswer(stranger, { type: "captcha-answer", value: String(problems[0].answer) });
+      await room.handleCaptchaToken(stranger, { type: "captcha-token", token: "ts-valid" });
       expect(challengeFor(room, host)).toBeTruthy();
       expect(stranger.lastOf("captcha-result")).toBeNull();
+      expect(siteverifyCalls).toHaveLength(0);
     });
   });
 
-  it("reconnect re-offers the remaining problems on the new socket", async () => {
+  it("reconnect re-offers the Turnstile challenge with remaining budget", async () => {
     const host = makeConn("host");
     const guest = makeConn("guest");
-    const conns = [host, guest]; // mutable: the replacement socket joins mid-test
+    const conns = [host, guest];
     await withRoom(conns, async (room) => {
       await join(room, host, "Host");
       await join(room, guest, "Guest");
       await raceWithOneTrigger(room, { conn: host }, [guest]);
 
       const challenge = challengeFor(room, host);
-      // Answer one correctly, then "drop" and reconnect on a fresh socket.
-      await answerCaptcha(room, host, challenge, 1);
       host.sent.length = 0;
       const host2 = makeConn("host-2");
       conns.push(host2);
       const hostRacerId = room.playerFor(host).racerId;
-      // Most of the budget is already spent by the time the socket comes back.
       challenge.deadline = Date.now() + 2000;
       await room.handleHello(host2, { type: "hello", playerId: hostRacerId, handle: "Host" });
 
       const msg = host2.lastOf("captcha");
-      expect(msg).toBeTruthy();
-      expect(msg.problems).toHaveLength(challenge.count - 1);
-      for (const p of msg.problems) expect(Object.keys(p)).toEqual(["problem"]);
-      // The clock the client shows is what is left of the server's deadline —
-      // a re-offer must not hand back a full fresh budget.
+      expect(msg).toMatchObject({
+        type: "captcha",
+        provider: "turnstile",
+        siteKey: env.TURNSTILE_SITE_KEY,
+        challengeId: challenge.id,
+        action: TURNSTILE_ACTION,
+      });
       expect(msg.remainingMs).toBeGreaterThan(0);
       expect(msg.remainingMs).toBeLessThanOrEqual(2000);
     });
@@ -676,7 +690,7 @@ describe("private room — grading and consequences", () => {
 });
 
 describe("public quickmatch room", () => {
-  it("challenges a superhuman-paced human and holds the row", async () => {
+  it("challenges a superhuman-paced human with Turnstile and holds the row", async () => {
     const conns = [makeConn("a")];
     const stub = env.PublicRaceRoom.get(env.PublicRaceRoom.idFromName("m-cap-" + crypto.randomUUID()));
     await runInDurableObject(stub, async (room) => {
@@ -690,7 +704,6 @@ describe("public quickmatch room", () => {
       });
       expect(room.state.players.filter((p) => !p.isBot)).toHaveLength(1);
 
-      // Force the auto-start, run the countdown, then race superhumanly.
       room.state.autoStartDeadline = Date.now() - 1;
       await room.onAlarm();
       for (let i = 0; i < 8 && room.state.state === "countdown"; i++) {
@@ -710,15 +723,18 @@ describe("public quickmatch room", () => {
       const challenge = room.state.captchaChallenges?.[player.id];
       expect(challenge).toBeTruthy();
       const msg = conns[0].lastOf("captcha");
-      expect(msg).toBeTruthy();
-      expect(msg.problems).toHaveLength(challenge.count);
+      expect(msg).toMatchObject({
+        type: "captcha",
+        provider: "turnstile",
+        siteKey: env.TURNSTILE_SITE_KEY,
+        challengeId: challenge.id,
+      });
 
       // Bots must not be challenged and the row stays held.
       expect(Object.keys(room.state.captchaChallenges)).toEqual([player.id]);
       expect(await rowsForRoom(room)).toHaveLength(0);
 
-      // Grading works the same way.
-      await answerCaptcha(room, conns[0], challenge, challenge.count);
+      await room.handleCaptchaToken(conns[0], { type: "captcha-token", token: "ts-valid-qm" });
       const rows = await rowsForRoom(room);
       expect(rows).toHaveLength(1);
       expect(rows[0].suspect).toBe(0);
