@@ -298,11 +298,11 @@ When changing dependencies:
   which works without leaving `.nvmrc`'s Node 22 (it bundles npm 10, and npm 10 will not add
   the foreign-platform entries back, nor will CI on Node 22 notice they are gone).
 - **Never** delete `package-lock.json` to regenerate it from scratch. A clean resolve
-  ignores the currently pinned versions and dies on an `ERESOLVE` conflict, because
-  `wrangler`'s newest release peer-requires `@cloudflare/workers-types@^5` while
-  `package.json` asks for `^4`.
-- Sanity check before committing: the lockfile should contain ~82 of those platform
-  entries, and `npm ci` should pass on the newest Node you have, not only on `.nvmrc`'s.
+  ignores currently pinned versions across transitive packages; upgrade targeted packages
+  with `npm install --package-lock-only` instead.
+- Sanity check before committing: the lockfile should record all multi-platform optional
+  entries (82+ across `@esbuild/*`, `@cloudflare/workerd-*`, `lightningcss-*`, etc.), and
+  `npm ci` should pass on the newest Node you have, not only on `.nvmrc`'s.
 
 ## Tests run under two runners
 

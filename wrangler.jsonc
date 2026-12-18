@@ -14,11 +14,12 @@
   // lines from worker/logger.js are queryable. Sampling is 1 (keep everything)
   // because current traffic is low enough that full retention is cheap and
   // partial sampling makes rare errors unfindable. Revisit if volume grows.
-  // Note: `redact_query_string: true` is enabled via Cloudflare's Worker
-  // Settings API because Wrangler 4.88 does not yet expose it in config.
+  // `redact_query_string: true` strips sensitive query params (?token=,
+  // ?admission=, ?room=) from stored invocation logs and traces on every deploy.
   "observability": {
     "enabled": true,
-    "head_sampling_rate": 1
+    "head_sampling_rate": 1,
+    "redact_query_string": true
   },
   // Runtime secrets configured out-of-band via `wrangler secret put` (never committed):
   //   BETTER_AUTH_SECRET, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, RESEND_API_KEY, ADMIN_TOKEN,
@@ -156,11 +157,13 @@
         "binding": "ASSETS",
         "not_found_handling": "404-page"
       },
-      // As of wrangler 4.88, observability is inherited from the top level;
-      // this block is repeated only for explicitness.
+      // Repeating `observability` under a named env replaces (rather than
+      // merges) the top-level block, so keep `redact_query_string: true` here
+      // too or preview deploys reset it to false.
       "observability": {
         "enabled": true,
-        "head_sampling_rate": 1
+        "head_sampling_rate": 1,
+        "redact_query_string": true
       },
       // Mirrors top-level secrets/vars set via `wrangler secret put --env preview`,
       // including Cloudflare Turnstile (TURNSTILE_SITE_KEY, TURNSTILE_SECRET_KEY) and
