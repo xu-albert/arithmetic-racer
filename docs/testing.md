@@ -41,7 +41,7 @@ under two runners":
   the pure-helper files under `server/` (`room-stats.test.js`, `captcha.test.js`),
   explicitly excluded from vitest in `vitest.config.js` and listed by name in the `test`
   script, `migrations/*.test.js` (schema/backfill replay against in-memory SQLite), and
-  `scripts/*.test.mjs` (the schema-drift checker's own logic).
+  `scripts/*.test.mjs` (the schema-drift checker and Wrangler config contracts).
 - **`vitest run`** — everything that needs a real Worker/Durable Object/D1 binding, via
   `@cloudflare/vitest-pool-workers`: `worker/**/*.test.js` (routes) and `server/**/*.test.js`
   (room logic, minus the two pure-helper files above). Each test file gets its own
@@ -66,7 +66,7 @@ number copied into this file. The two move independently — treat a widening ga
 ## 2. Unit tests
 
 **Convention:** every test file is colocated with the module it tests, named
-`<module>.test.js` (or `.test.mjs` for the two `scripts/` files, matching their source
+`<module>.test.js` (or `.test.mjs` for the `scripts/` files, matching their source
 extension). There is no separate `tests/` tree — this is enforced structurally, not by
 lint: a stray test file in the wrong directory silently joins the wrong runner (see
 `vitest.config.js`'s `include` globs).
@@ -79,7 +79,7 @@ lint: a stray test file in the wrong directory silently joins the wrong runner (
 | `worker/*.test.js` | `vitest` | Worker-level helpers with D1/binding dependencies: `auth.test.js` (better-auth Google sign-up and account linking, password reset verification/detach, explicit rate-limit enforcement on `cf-connecting-ip`, and fail-closed `BETTER_AUTH_SECRET` check), `claim.test.js` (`runClaim` in `auth.js` and browser-bound claim proof gating on signup and first-username-set), `device-proof.test.js` (`ar_device_bind` cookie + short-lived `claimProof` minting, verification, `POST /api/device-proof`, and first-race binding), `email.test.js`, `log-throttle.test.js`, `logger.test.js` (including sensitive-key redaction), `mobile-auth.test.js` (bearer token HTTP and room WebSocket auth, web cookie CSRF preservation, self-service account deletion with D1 cleanup and Apple token revocation, and conditional Sign in with Apple provider configuration), `plausibility.test.js`, `race-result-store.test.js`, `race-score.test.js`, `rate-limit.test.js`, `user-agent.test.js`, `username-validator.test.js`, `version.test.js` |
 | `worker/routes/*.test.js` | `vitest` | Route handlers: `admin.test.js`, `contact.test.js`, `leaderboard.test.js`, `matchmake.test.js` + `matchmake-e2e.test.js`, `me.test.js`, `race-result.test.js`, `recent-finishes.test.js`, `captcha-exclusion.test.js` |
 | `migrations/*.test.js` | `node --test` | `migrations.test.js` (schema left behind by replaying all files into in-memory SQLite), `points-backfill.test.js` (data-rewrite migration) |
-| `scripts/*.test.mjs` | `node --test` | `check-schema-drift.test.mjs`, `sql-constraints.test.mjs` — the drift checker's own logic |
+| `scripts/*.test.mjs` | `node --test` | `check-schema-drift.test.mjs`, `sql-constraints.test.mjs` (the drift checker's own logic), and `wrangler-config.test.mjs` (`wrangler.jsonc` prod/preview `observability.redact_query_string` contract against installed Wrangler) |
 
 **How to run:**
 - Everything: `npm test` (see §12).
